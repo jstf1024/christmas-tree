@@ -2,8 +2,12 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <meta name="theme-color" content="#030b08">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Christmas Wish">
 <title>A Christmas Wish · 圣诞的心愿</title>
 <link rel="stylesheet" href="./styles.css">
 
@@ -26,6 +30,65 @@
   <!-- ============ 3D 场景 / 特效层 ============ -->
   <canvas id="scene-canvas"></canvas>
   <canvas id="trail-canvas"></canvas>
+  <!-- 专属手势写字画布（双手张开飞旋转场进入） -->
+  <section class="write-stage" id="write-stage" aria-label="专属手势写字画布" aria-hidden="true">
+    <div class="write-stage__backdrop" aria-hidden="true">
+      <div class="write-stage__nebula"></div>
+      <div class="write-stage__stars"></div>
+    </div>
+    <canvas id="write-canvas"></canvas>
+    <div class="write-stage__top">
+      <div class="write-stage__badge">
+        <span class="write-stage__dot"></span>
+        <span>星光写字画布 · STARLIGHT CANVAS</span>
+      </div>
+      <div class="write-stage__guide">伸出食指隔空挥毫 · 鼠标/手指触屏直接书写 · 双手张开返回圣诞树</div>
+    </div>
+    <div class="write-toolbar" id="write-toolbar" role="toolbar" aria-label="画布工具栏">
+      <div class="write-toolbar__group write-toolbar__group--colors">
+        <span class="write-toolbar__label">笔色</span>
+        <div class="magic-swatches" id="canvas-write-swatches">
+          <button class="magic-swatch is-active" data-color="gold" style="--sw:#ffd88a" title="香槟金" aria-label="香槟金"></button>
+          <button class="magic-swatch" data-color="ice" style="--sw:#88e2ff" title="极光冰蓝" aria-label="极光冰蓝"></button>
+          <button class="magic-swatch" data-color="rose" style="--sw:#ff9cc4" title="玫瑰粉" aria-label="玫瑰粉"></button>
+          <button class="magic-swatch" data-color="red" style="--sw:#ff7266" title="圣诞暖红" aria-label="圣诞暖红"></button>
+          <button class="magic-swatch" data-color="star" style="--sw:#eef4ff" title="星辰白" aria-label="星辰白"></button>
+        </div>
+      </div>
+      <span class="write-toolbar__sep"></span>
+      <div class="write-toolbar__group write-toolbar__group--widths">
+        <span class="write-toolbar__label">笔触</span>
+        <div class="write-width-group" id="canvas-write-widths">
+          <button class="write-width-btn" data-width="thin" title="细笔触">细</button>
+          <button class="write-width-btn is-active" data-width="medium" title="中笔触">中</button>
+          <button class="write-width-btn" data-width="thick" title="粗笔触">粗</button>
+        </div>
+      </div>
+      <span class="write-toolbar__sep"></span>
+      <div class="write-toolbar__group write-toolbar__group--switches">
+        <label class="magic-switch" title="单指食指隔空写字开关">
+          <input type="checkbox" id="canvas-gesture-toggle" checked>
+          <span></span>
+          <em>手势写字</em>
+        </label>
+        <label class="magic-switch" title="鼠标/触屏直接书写开关">
+          <input type="checkbox" id="canvas-mouse-toggle" checked>
+          <span></span>
+          <em>触控画笔</em>
+        </label>
+      </div>
+      <span class="write-toolbar__sep"></span>
+      <div class="write-toolbar__group write-toolbar__group--actions">
+        <button class="write-tool-btn" id="canvas-undo" title="撤销上一笔 (Ctrl+Z)">↺ 撤销</button>
+        <button class="write-tool-btn write-tool-btn--danger" id="canvas-clear" title="清空画布">清屏</button>
+        <button class="write-tool-btn" id="canvas-save" title="保存作品为 PNG">保存 PNG</button>
+      </div>
+      <span class="write-toolbar__sep"></span>
+      <button class="write-tool-btn write-tool-btn--return" id="canvas-return-tree" title="双手张开或点击返回圣诞树">
+        ✦ 返回圣诞树
+      </button>
+    </div>
+  </section>
   <div class="grain"></div>
   <div class="vignette"></div>
 
@@ -89,12 +152,10 @@
     <div class="gesture-pill__orb"><i></i></div>
     <div class="gesture-pill__copy">
       <div class="gesture-pill__title" id="gesture-title">等待手势</div>
-      <div class="gesture-pill__sub" id="gesture-sub">张开手掌，让树在光里舒展</div>
+      <div class="gesture-pill__sub" id="gesture-sub">握拳聚树 · 双手张开飞旋切画布 · 双手合十祈愿</div>
     </div>
     <div class="gesture-pill__meter"><i id="gesture-meter"></i></div>
   </div>
-
-  <div class="move-hint">移动手掌，让光追随你的轨迹 ✦</div>
 
   <!-- ============ 左侧题字牌（To: xxx） ============ -->
   <div class="dedication" id="dedication">
@@ -142,17 +203,193 @@
       </span>
       <span class="gesture-item__copy"><b>旋掌转动</b><small>顺逆时针转树</small></span>
     </div>
-    <div class="gesture-item" data-gesture="ok">
+    <div class="gesture-item" data-gesture="pinch">
       <span class="gesture-item__icon">
         <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 20V7a2 2 0 014 0v13M18 20v-9a2 2 0 014 0v9"/>
-          <circle cx="9" cy="22" r="3"/><circle cx="23" cy="22" r="3"/>
-          <path d="M12 25h8"/>
+          <circle cx="16" cy="12" r="4.5"/>
+          <path d="M12.5 15.5L9 24M19.5 15.5L23 24M12 12H7M25 12h-5"/>
         </svg>
       </span>
-      <span class="gesture-item__copy"><b>OK · 心愿</b><small>拇指食指成圈，星光四散，浮现一句心里话</small></span>
+      <span class="gesture-item__copy"><b>捏合抓图</b><small>抓取放大照片</small></span>
+    </div>
+    <div class="gesture-item" data-gesture="both-open">
+      <span class="gesture-item__icon">
+        <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M6 19v-7a1.5 1.5 0 013 0v5M9 16v-6.5a1.5 1.5 0 013 0V16M12 16v-4.5a1.5 1.5 0 013 0V19c0 3.2-2 5.5-5 5.5H8.5C6.5 24.5 5 22.8 5 20.5V18"/>
+          <path d="M26 19v-7a1.5 1.5 0 00-3 0v5M23 16v-6.5a1.5 1.5 0 00-3 0V16M20 16v-4.5a1.5 1.5 0 00-3 0V19c0 3.2 2 5.5 5 5.5h1.5c2 0 3.5-1.7 3.5-4V18"/>
+        </svg>
+      </span>
+      <span class="gesture-item__copy"><b>双手张开</b><small>飞旋切画布</small></span>
+    </div>
+    <div class="gesture-item" data-gesture="prayer">
+      <span class="gesture-item__icon">
+        <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M16 5v20"/>
+          <path d="M16 7l-5.5 8.5c-1 1.6-1 3.6 0 5.2L14 25h2"/>
+          <path d="M16 7l5.5 8.5c1 1.6 1 3.6 0 5.2L18 25h-2"/>
+          <path d="M12 4.5L10.5 3M20 4.5L21.5 3"/>
+        </svg>
+      </span>
+      <span class="gesture-item__copy"><b>双手合十</b><small>2秒祈愿祝福</small></span>
     </div>
   </div>
+
+  <!-- ============ 3D 照片放大悬浮控制条 ============ -->
+  <div class="grab-bar" id="grab-bar" role="toolbar" aria-label="照片控制">
+    <span class="grab-bar__title" id="grab-bar-title">圣诞回忆</span>
+    <span class="grab-bar__sep"></span>
+    <button class="grab-bar__btn" id="grab-prev" title="上一张">← 上一张</button>
+    <button class="grab-bar__btn" id="grab-next" title="下一张">下一张 →</button>
+    <button class="grab-bar__btn grab-bar__btn--primary" id="grab-release" title="放回树上 (Esc)">放回树上</button>
+  </div>
+
+  <!-- ============ 魔法工坊：音乐 / 荧光手写 / 空中祝福 ============ -->
+  <aside class="magic-dock" id="magic-dock" aria-label="魔法工坊">
+    <div class="magic-dock__drawer" id="magic-drawer">
+      <div class="magic-dock__tabs" role="tablist">
+        <button class="magic-tab is-active" data-tab="music" role="tab" aria-selected="true">♫ 音乐旋律</button>
+        <button class="magic-tab" data-tab="write" role="tab" aria-selected="false">✦ 荧光手写</button>
+        <button class="magic-tab" data-tab="wish3d" role="tab" aria-selected="false">✧ 空中祝福</button>
+        <button class="magic-dock__collapse" id="magic-collapse" title="收起工坊" aria-label="收起工坊">−</button>
+      </div>
+
+      <!-- Tab 1: 音乐旋律 -->
+      <div class="magic-pane is-active" data-pane="music">
+        <div class="magic-track-row">
+          <div class="magic-eq" id="music-eq" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+          <div class="magic-track-info">
+            <div class="magic-track-title" id="music-track-title">铃儿响叮当 · Jingle Bells</div>
+            <div class="magic-track-sub" id="music-status-hint">点击播放开启圣诞八音盒</div>
+          </div>
+        </div>
+        <div class="magic-controls-row">
+          <button class="magic-btn" id="music-prev" title="上一首" aria-label="上一首">‹</button>
+          <button class="magic-btn magic-btn--primary" id="music-play">▶ 播放</button>
+          <button class="magic-btn" id="music-next" title="下一首" aria-label="下一首">›</button>
+          <button class="magic-btn magic-btn--ghost" id="music-import">导入音频</button>
+          <input type="file" id="music-file" accept="audio/*,.mp3,.wav,.ogg,.m4a" hidden>
+        </div>
+        <div class="magic-track-chips" id="music-track-chips">
+          <button class="magic-chip is-active" data-track="0">铃儿响叮当</button>
+          <button class="magic-chip" data-track="1">平安夜</button>
+          <button class="magic-chip" data-track="2">祝你圣诞快乐</button>
+        </div>
+        <div class="magic-sliders-row">
+          <label class="magic-range-label">
+            <span>音量</span>
+            <input type="range" id="music-volume" min="0" max="100" value="65">
+          </label>
+          <label class="magic-switch">
+            <input type="checkbox" id="music-sfx-toggle" checked>
+            <span></span>
+            <em>交互音效</em>
+          </label>
+        </div>
+      </div>
+
+      <!-- Tab 2: 写字画布（专属隔空荧光手写） -->
+      <div class="magic-pane" data-pane="write">
+        <button class="magic-btn magic-btn--primary magic-btn--full" id="enter-write-canvas">
+          ✦ 进入专属写字画布（飞旋转场）
+        </button>
+        <div class="magic-switches-row">
+          <label class="magic-switch">
+            <input type="checkbox" id="write-gesture-toggle" checked>
+            <span></span>
+            <em>单指隔空写字</em>
+          </label>
+          <label class="magic-switch">
+            <input type="checkbox" id="write-mouse-toggle" checked>
+            <span></span>
+            <em>鼠标画笔</em>
+          </label>
+        </div>
+        <div class="magic-colors-row">
+          <span class="magic-label">星光笔色</span>
+          <div class="magic-swatches" id="write-swatches">
+            <button class="magic-swatch is-active" data-color="gold" style="--sw:#ffd88a" title="香槟金" aria-label="香槟金"></button>
+            <button class="magic-swatch" data-color="ice" style="--sw:#88e2ff" title="极光冰蓝" aria-label="极光冰蓝"></button>
+            <button class="magic-swatch" data-color="rose" style="--sw:#ff9cc4" title="玫瑰粉" aria-label="玫瑰粉"></button>
+            <button class="magic-swatch" data-color="red" style="--sw:#ff7266" title="圣诞暖红" aria-label="圣诞暖红"></button>
+            <button class="magic-swatch" data-color="star" style="--sw:#eef4ff" title="星辰白" aria-label="星辰白"></button>
+          </div>
+        </div>
+        <div class="magic-controls-row">
+          <button class="magic-btn" id="write-undo" title="撤销上一笔 (Ctrl+Z)">↺ 撤销</button>
+          <button class="magic-btn magic-btn--danger" id="write-clear">清空笔迹</button>
+        </div>
+        <div class="magic-hint-line" id="write-hint">在圣诞树界面双手张开保持 0.4s 飞旋进入画布，切回后画作自动保留</div>
+      </div>
+
+      <!-- Tab 3: 空中祝福（3D 发光粒子字 + 双手合十祈愿预览） -->
+      <div class="magic-pane" data-pane="wish3d">
+        <div class="magic-input-row">
+          <input type="text" id="wish3d-input" maxlength="28" placeholder="输入中英文祝福语，如 圣诞快乐 ✨" spellcheck="false">
+          <button class="magic-btn magic-btn--primary" id="wish3d-apply">凝聚</button>
+        </div>
+        <div class="magic-track-chips" id="wish3d-presets">
+          <button class="magic-chip" data-preset="圣诞快乐 ✨">圣诞快乐 ✨</button>
+          <button class="magic-chip" data-preset="Merry Christmas">Merry Christmas</button>
+          <button class="magic-chip" data-preset="愿岁岁常欢愉">愿岁岁常欢愉</button>
+          <button class="magic-chip" data-preset="和你一起看星光">和你一起看星光</button>
+        </div>
+        <div class="magic-colors-row">
+          <span class="magic-label">星尘配色</span>
+          <div class="magic-swatches" id="wish3d-palettes">
+            <button class="magic-swatch is-active" data-palette="gold" style="--sw:#ffd27a" title="香槟暖金" aria-label="香槟暖金"></button>
+            <button class="magic-swatch" data-palette="ice" style="--sw:#8fdfff" title="极光冰蓝" aria-label="极光冰蓝"></button>
+            <button class="magic-swatch" data-palette="rose" style="--sw:#ffa9ce" title="星雾玫瑰" aria-label="星雾玫瑰"></button>
+            <button class="magic-swatch" data-palette="warm" style="--sw:#ffdfd0" title="圣诞暖白" aria-label="圣诞暖白"></button>
+          </div>
+          <button class="magic-btn magic-btn--ghost" id="wish3d-clear">清除</button>
+        </div>
+        <div class="magic-divider"></div>
+        <button class="magic-btn magic-btn--ghost magic-btn--full" id="prayer-preview-btn" title="无摄像头也可预览双手合十 2 秒星芒过渡与祝福语">
+          🙏 双手合十祈愿（2s 预览）
+        </button>
+        <button class="magic-btn magic-btn--ghost magic-btn--full magic-btn--mobile-only" id="mobile-edit-dedication" title="修改圣诞树题字">
+          ✎ 修改 To: 题字
+        </button>
+      </div>
+    </div>
+
+    <!-- 折叠后的极简胶囊入口 -->
+    <div class="magic-dock__bar">
+      <button class="magic-pill" id="magic-toggle" aria-expanded="false" title="展开魔法工坊：音乐 / 写字 / 3D祝福">
+        <span class="magic-pill__star">✦</span>
+        <span>魔法工坊</span>
+      </button>
+      <button class="magic-pill magic-pill--music" id="magic-quick-play" title="播放 / 暂停圣诞旋律" aria-label="播放或暂停音乐">
+        <span id="magic-quick-icon">▶</span>
+        <span class="magic-pill__track" id="magic-quick-title">八音盒</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- ============ 移动端单手拇指快捷胶囊栏（仅 <= 768px 显示） ============ -->
+  <div class="magic-sheet-scrim" id="magic-sheet-scrim" aria-hidden="true"></div>
+  <nav class="mobile-action-bar" id="mobile-action-bar" aria-label="手机快捷操作栏">
+    <button class="mobile-action-btn" id="mob-music" aria-label="播放或暂停圣诞音乐">
+      <span class="mobile-action-btn__icon">♫<i class="mobile-music-dot" aria-hidden="true"></i></span>
+      <span class="mobile-action-btn__label">音乐</span>
+    </button>
+    <button class="mobile-action-btn" id="mob-write" aria-label="进入荧光写字画布">
+      <span class="mobile-action-btn__icon">✦</span>
+      <span class="mobile-action-btn__label">写字</span>
+    </button>
+    <button class="mobile-action-btn" id="mob-pray" aria-label="双手合十祈愿祝福">
+      <span class="mobile-action-btn__icon">🙏</span>
+      <span class="mobile-action-btn__label">祈愿</span>
+    </button>
+    <button class="mobile-action-btn" id="mob-album" aria-label="打开回忆相册">
+      <span class="mobile-action-btn__icon">🖼</span>
+      <span class="mobile-action-btn__label">相册</span>
+    </button>
+    <button class="mobile-action-btn" id="mob-more" aria-expanded="false" aria-label="展开魔法工坊抽屉">
+      <span class="mobile-action-btn__icon">⚙</span>
+      <span class="mobile-action-btn__label">更多</span>
+    </button>
+  </nav>
 
   <!-- ============ 摄像头小窗 ============ -->
   <aside class="camera-panel is-collapsed" id="camera-panel">
@@ -284,7 +521,23 @@
     </button>
   </div>
 
-  <!-- ============ OK 手势：中央随机文案 ============ -->
+  <!-- ============ 双手合十：2.0 秒金色星芒汇聚过渡 ============ -->
+  <div class="prayer-transition" id="prayer-transition" aria-hidden="true">
+    <div class="prayer-transition__core">
+      <div class="prayer-transition__halo"></div>
+      <svg class="prayer-transition__ring" viewBox="0 0 180 180" aria-hidden="true">
+        <circle class="prayer-transition__track" cx="90" cy="90" r="74"/>
+        <circle class="prayer-transition__arc" id="prayer-arc" cx="90" cy="90" r="74"/>
+      </svg>
+      <div class="prayer-transition__sparks" aria-hidden="true">
+        <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+      </div>
+      <div class="prayer-transition__star">✦</div>
+    </div>
+    <div class="prayer-transition__label" id="prayer-label">心愿凝聚中…</div>
+  </div>
+
+  <!-- ============ 双手合十：中央祝福文案 ============ -->
   <div class="wish-quote" id="wish-quote" aria-live="polite">
     <div class="wish-quote__ornament"><span></span><i>✦</i><span></span></div>
     <p class="wish-quote__text" id="wish-quote-text"></p>
@@ -302,8 +555,10 @@
     <div class="welcome-card__grid">
       <div class="welcome-card__item"><b>✊ 握拳</b><span>粒子聚成树</span></div>
       <div class="welcome-card__item"><b>🖐️ 张开</b><span>散开 · 缩放</span></div>
+      <div class="welcome-card__item"><b>🤏 捏合</b><span>抓取放大照片</span></div>
+      <div class="welcome-card__item"><b>🙌 双手张开</b><span>飞旋进写字画布</span></div>
       <div class="welcome-card__item"><b>🔄 旋掌</b><span>转动圣诞树</span></div>
-      <div class="welcome-card__item"><b>👌 OK</b><span>心愿文案</span></div>
+      <div class="welcome-card__item"><b>🙏 双手合十</b><span>2秒祈愿祝福</span></div>
     </div>
     <div class="welcome-card__tip">
       <span class="welcome-card__tip-icon">◉</span>
@@ -340,10 +595,13 @@
           <span class="btn__icon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="2.5" y="6.5" width="13" height="11" rx="2"/><path d="M15.5 10l6-3v10l-6-3z"/></svg>
           </span>
-          <span class="btn__copy"><b id="start-camera-label">开启摄像头</b><small>用手势点亮这棵树</small></span>
+          <span class="btn__copy"><b id="start-camera-label">开启摄像头</b><small id="start-camera-sub">用手势点亮这棵树</small></span>
           <span class="btn__arrow">→</span>
         </button>
-        <button class="btn btn--ghost" id="start-demo">无摄像头漫游</button>
+        <button class="btn btn--ghost" id="start-demo">
+          <span class="btn__demo-desktop">无摄像头漫游</span>
+          <span class="btn__demo-mobile"><b>直接触控畅玩</b><small>单手旋转 · 点照片 · 手指写荧光字</small></span>
+        </button>
       </div>
 
       <div class="load-status" id="load-status"><i></i><span id="load-status-text">正在准备手势识别…</span></div>
@@ -351,8 +609,10 @@
       <ul class="intro__legend">
         <li><span class="legend-dot"></span>握拳 · 聚合成树</li>
         <li><span class="legend-dot"></span>张开 · 散开缩放</li>
+        <li><span class="legend-dot"></span>捏合 · 抓取放大照片</li>
+        <li><span class="legend-dot"></span>双手张开 · 飞旋进写字画布</li>
         <li><span class="legend-dot"></span>旋掌 · 顺逆时针转动</li>
-        <li><span class="legend-dot"></span>OK 手势 · 星光四散，浮现心愿</li>
+        <li><span class="legend-dot"></span>双手合十 · 2秒祈愿祝福</li>
       </ul>
 
       <div class="intro__guide">

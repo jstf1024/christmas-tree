@@ -24,16 +24,64 @@ export const gesture = {
   palmY: 0,
   palmPath: [],         // 手掌运动路径 [{x,y,t}]，用于拖尾
   pathActive: false,
-  // OK 手势：粒子隐去 + 中央随机文案
-  ok: false,            // 是否识别到 OK 手势
-  okPulse: 0,           // 每次新触发 OK 递增，供文案层做一次性出场动画
-  wishActive: false,    // 文案正在展示（含手势收回后的展示期），粒子据此保持隐去
-  mode: "idle",         // idle | fist | open | pinch | point | spin | ok
+  // 双场景状态机：圣诞树 <-> 专属手势写字画布
+  sceneMode: "tree",        // 'tree' | 'transition-to-canvas' | 'canvas' | 'transition-to-tree'
+  transitionSpinBoost: 0,   // 转场附加自旋角速度（rad/s，最高约 ~15 rad/s）
+  transitionFade: 1,        // 转场树体透明度（1=完整，0=淡出）
+  transitionEnergy: 0,      // 0..1，驱动加速转场时树体粒子绽放与星辉爆发
+  // 双手手势与祈愿祝福状态
+  bothOpen: false,          // 双手张开手势
+  bothOpenProgress: 0,      // 0..1，双手张开保持触发进度
+  prayerActive: false,      // 双手合十手势
+  prayerProgress: 0,        // 0..1，2.0 秒祈愿过渡进度
+  wishPhase: "idle",        // 'idle' | 'charging' | 'showing'
+  wishActive: false,        // 祝福文案展示中，粒子保持隐去
+  mode: "idle",             // idle | fist | open | pinch | point | spin | both-open | prayer
   // 机器学习手势识别（gesture-learn.js 每帧写入）
-  mlLabel: "",          // 当前识别出的类别 key
-  mlConfidence: 0,      // 置信度 0..1
-  mlPrediction: null,   // 完整预测 {label, confidence, margin, scores}
+  mlLabel: "",              // 当前识别出的类别 key
+  mlConfidence: 0,          // 置信度 0..1
+  mlPrediction: null,       // 完整预测 {label, confidence, margin, scores}
+  // 照片 3D 抓取放大状态
+  grabbedPhotoId: null,     // 当前被 3D 抓取放大的照片 ID（null 表示无）
+  grabMode: "none",         // "none" | "gesture" | "locked"
 };
+
+/** 场景模式切换辅助（统一维护状态并派发事件） */
+export function setSceneMode(nextMode) {
+  const prev = gesture.sceneMode;
+  if (prev === nextMode) return false;
+  gesture.sceneMode = nextMode;
+  bus.emit("scene:mode-change", { mode: nextMode, prev });
+  return true;
+}
+
+/** 3D 照片抓取状态辅助（统一维护状态并派发事件） */
+export function setGrabbedPhoto(id, mode = "none") {
+  const nextId = id == null ? null : id;
+  const nextMode = nextId == null ? "none" : (mode === "none" ? "locked" : mode);
+  const prevId = gesture.grabbedPhotoId;
+  const prevMode = gesture.grabMode;
+  if (prevId === nextId && prevMode === nextMode) return false;
+
+  gesture.grabbedPhotoId = nextId;
+  gesture.grabMode = nextMode;
+  bus.emit("photo:grab-change", {
+    id: nextId,
+    mode: nextMode,
+    prevId,
+    prevMode,
+  });
+  if (nextId !== null && prevId !== nextId) {
+    bus.emit("sfx:play", { type: "photo-grab" });
+  } else if (nextId === null && prevId !== null) {
+    bus.emit("sfx:play", { type: "photo-release" });
+  }
+  return true;
+}
+
+export function clearGrabbedPhoto() {
+  return setGrabbedPhoto(null, "none");
+}
 
 /** 照片数据：每张 {id, src, caption, ...运行态由 main.js 填充} */
 export const photos = [];

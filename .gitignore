@@ -31,9 +31,16 @@ desktop.ini
 .vscode/
 *.swp
 
-# ===== 日志 =====
+# ===== 日志与临时文件 =====
 *.log
+*.tmp
+*.temp
+*.bak
 npm-debug.log*
+
+# ===== 环境变量 =====
+.env
+.env.*
 
 # ===== 本地工作区数据 =====
 .workbuddy/

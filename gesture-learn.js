@@ -21,7 +21,6 @@ export const CLASSES = [
   { key: "open",  name: "张开",       short: "张",   color: "#d9b370" },
   { key: "pinch", name: "捏合",       short: "捏",   color: "#7ec8a0" },
   { key: "point", name: "食指",       short: "指",   color: "#8fb8e8" },
-  { key: "ok",    name: "OK",         short: "OK",   color: "#f0cf7a" },
 ];
 const CLASS_KEYS = CLASSES.map(c => c.key);
 const KEY_INDEX = Object.fromEntries(CLASS_KEYS.map((k, i) => [k, i]));
@@ -314,7 +313,6 @@ function saveCfg() { try { localStorage.setItem(LS_CFG, JSON.stringify(config));
 
 let lastPrediction = null;
 let lastFeatures = null;
-let mlOkPrev = false;      // ML 侧 OK 边沿检测（接管模式下触发文案）
 
 // —— 切换手势时的「接管保持」：低置信度过渡帧不立刻退回规则层 ——
 let takeoverHold = "";     // 最近一次稳定接管的类别
@@ -327,7 +325,6 @@ export function recognize(landmarks) {
   lastFeatures = extractFeatures(landmarks);
   if (!lastFeatures) {
     lastPrediction = null; gesture.mlLabel = ""; gesture.mlConfidence = 0;
-    mlOkPrev = false;
     return null;
   }
   const pred = config.engine === "nn" && nn ? predictNN(lastFeatures) : predictKNN(lastFeatures);
@@ -342,7 +339,6 @@ export function recognize(landmarks) {
 export function resetRecognition() {
   lastPrediction = null;
   lastFeatures = null;
-  mlOkPrev = false;
   takeoverHold = "";
   takeoverHoldAt = 0;
   gesture.mlLabel = "";
@@ -364,14 +360,22 @@ export function getLastFeatures() { return lastFeatures; }
    六、ML 接管：用预测覆盖规则判定（只覆盖离散姿态，旋转/缩放仍用规则）
    ============================================================ */
 export function applyTakeover() {
-  // 未接管：不写任何手势状态，且清掉保持与边沿，退出后干净重来
+  // 未接管：不写任何手势状态，且清掉保持，退出后干净重来
   // 注意：纯预览模式只收起面板，不暂停接管——否则树会退回规则判定，「效果」就不对了
   if (!config.takeover) {
     takeoverHold = "";
-    mlOkPrev = false;
     return;
   }
-  if (!lastPrediction) { mlOkPrev = false; return; }
+  // 双手专属手势（双手张开切画布 / 双手合十祈愿）或转场/祈愿进行中：不让单手 ML 覆盖
+  if (
+    gesture.bothOpen ||
+    gesture.prayerActive ||
+    gesture.sceneMode !== "tree" && gesture.sceneMode !== "canvas" ||
+    gesture.wishPhase !== "idle"
+  ) {
+    return;
+  }
+  if (!lastPrediction) return;
 
   const t = performance.now();
   const conf = lastPrediction.confidence;
@@ -388,22 +392,16 @@ export function applyTakeover() {
   } else {
     // 长时间低置信度：交还规则层
     takeoverHold = "";
-    mlOkPrev = false;
     return;
   }
 
   gesture.pinch = L === "pinch";
   gesture.point = L === "point";
-  gesture.ok = L === "ok";
   // 握拳 / 张开 → 覆盖 openness，驱动聚合 / 散开
   if (L === "fist") gesture.openness = 0.12;
   else if (L === "open") gesture.openness = 0.92;
-  gesture.mode = gesture.ok ? "ok" : gesture.point ? "point"
+  gesture.mode = gesture.point ? "point"
     : gesture.pinch ? "pinch" : L === "fist" ? "fist" : L === "open" ? "open" : gesture.mode;
-  // ML 识别到 OK 的上升沿 → 递增 okPulse，复用现有文案触发链
-  const mlOkNow = L === "ok";
-  if (mlOkNow && !mlOkPrev) gesture.okPulse++;
-  mlOkPrev = mlOkNow;
 }
 
 /* ============================================================
@@ -474,7 +472,7 @@ export function initTrainer() {
         <button class="trainer__btn" id="trainer-reset" title="快捷键 R">↺ 重置识别</button>
         <button class="trainer__btn" id="trainer-preview" title="快捷键 P">◉ 纯预览</button>
       </div>
-      <div class="trainer__status" id="trainer-status">按数字键 1–6 快速采集当前姿势</div>
+      <div class="trainer__status" id="trainer-status">按数字键 1–5 快速采集当前姿势</div>
       <input type="file" id="trainer-file" accept="application/json,.json" hidden>
     </div>`;
   (document.getElementById("experience") || document.body).appendChild(wrap);
@@ -530,7 +528,7 @@ export function initTrainer() {
 
   // 事件
   ui.toggle.addEventListener("click", () => wrap.classList.toggle("is-min"));
-  ui.close.addEventListener("click", () => { config.showPanel = false; saveCfg(); wrap.classList.add("is-hidden"); });
+  ui.close.addEventListener("click", () => hideTrainer());
   ui.engine.value = config.engine;
   ui.engineLabel.textContent = config.engine === "nn" ? "神经网络" : "k-NN";
   ui.engine.addEventListener("change", () => {
@@ -672,7 +670,7 @@ export function updateTrainer(nowT) {
   }
   // 低置信度时给出引导（不覆盖用户刚点的采集提示，1.2s 后再说）
   if (!config.continuous && pred.confidence < 0.62 && nowT - lastStatusAt > 1200) {
-    setStatus("拿不准？摆好姿势按对应数字键 1–6 教它一次");
+    setStatus("拿不准？摆好姿势按对应数字键 1–5 教它一次");
     lastStatusAt = nowT;
   }
 }
@@ -687,6 +685,20 @@ export function showTrainer() {
   if (config.previewMode) setPreviewMode(false);
   ui.wrap.classList.remove("is-hidden");
   setStatus("已打开训练面板");
+}
+
+/** 隐藏面板（供关闭按钮 / Esc 键调用） */
+export function hideTrainer() {
+  if (!ui || !ui.wrap || ui.wrap.classList.contains("is-hidden")) return false;
+  config.showPanel = false;
+  saveCfg();
+  ui.wrap.classList.add("is-hidden");
+  return true;
+}
+
+/** 手势训练师面板当前是否处于打开可见态 */
+export function isTrainerOpen() {
+  return !!(ui && ui.wrap && !ui.wrap.classList.contains("is-hidden"));
 }
 
 /**
