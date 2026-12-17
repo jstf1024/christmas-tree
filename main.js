@@ -858,6 +858,7 @@ function animate() {
   updatePhotos(dt, time, fadeCur, audioEnergy, beat.playing ? beatPulse : 0);
   updateWishText3D(dt, time, camera, audioEnergy + beatPulse * 0.45, fadeCur);
   renderer.render(scene, camera);
+  bus.emit("scene:rendered");
 }
 
 /* ============================================================

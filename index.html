@@ -82,6 +82,7 @@
         <button class="write-tool-btn" id="canvas-undo" title="撤销上一笔 (Ctrl+Z)">↺ 撤销</button>
         <button class="write-tool-btn write-tool-btn--danger" id="canvas-clear" title="清空画布">清屏</button>
         <button class="write-tool-btn" id="canvas-save" title="保存作品为 PNG">保存 PNG</button>
+        <button class="write-tool-btn write-tool-btn--record" id="canvas-record-btn" title="开始或停止录屏">● 录屏</button>
       </div>
       <span class="write-toolbar__sep"></span>
       <button class="write-tool-btn write-tool-btn--return" id="canvas-return-tree" title="左手反剪刀手或点击返回圣诞树">
@@ -136,6 +137,10 @@
           <rect x="2.5" y="6.5" width="13" height="11" rx="2"/><path d="M15.5 10l6-3v10l-6-3z" stroke-linejoin="round"/>
         </svg>
       </button>
+      <button class="icon-btn icon-btn--wide icon-btn--record" id="record-btn" title="手动开启或停止录屏并保存视频" aria-label="录屏">
+        <span class="rec-dot" aria-hidden="true"></span>
+        <span id="record-btn-label">开始录屏</span>
+      </button>
       <span class="action-rule"></span>
       <button class="icon-btn icon-btn--wide" id="cinema-btn" title="净屏观赏：隐藏所有提示，只看星光" aria-label="净屏观赏">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -164,7 +169,7 @@
     <div class="dedication__row">
       <span class="dedication__to">To</span>
       <span class="dedication__colon">:</span>
-      <span class="dedication__name" id="dedication-name">亲爱的</span>
+      <span class="dedication__name" id="dedication-name">三镖客</span>
     </div>
     <div class="dedication__line"><span></span><i>✦</i><span></span></div>
     <div class="dedication__foot" id="dedication-foot">Merry Christmas · 2026</div>
@@ -382,8 +387,8 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
       </button>
     </div>
-    <div class="video-wrap">
-      <video id="webcam" autoplay playsinline muted></video>
+    <div class="video-wrap" id="video-wrap">
+      <video id="webcam" autoplay playsinline webkit-playsinline muted></video>
       <canvas id="hand-overlay"></canvas>
       <div class="video-placeholder" id="video-placeholder">
         <span class="video-placeholder__ring"></span>
@@ -463,7 +468,7 @@
             <div class="dedication__label">For you · 只为你</div>
             <div class="dedication__row">
               <span class="dedication__to">To</span><span class="dedication__colon">:</span>
-              <span class="dedication__name" id="dedication-preview-name">亲爱的</span>
+              <span class="dedication__name" id="dedication-preview-name">三镖客</span>
             </div>
             <div class="dedication__line"><span></span><i>✦</i><span></span></div>
             <div class="dedication__foot">Merry Christmas · 2026</div>
@@ -555,6 +560,12 @@
     <span>退出观赏</span>
   </button>
 
+  <!-- ============ 全局录屏悬浮控制按钮（进入体验后所有界面始终可见，支持手动点按开始/停止保存） ============ -->
+  <button class="record-pill" id="record-float-btn" type="button" title="点击开始或停止录屏并保存视频" aria-label="手动录屏按钮">
+    <span class="rec-dot" aria-hidden="true"></span>
+    <span class="record-pill__text" id="record-float-label">开始录屏</span>
+  </button>
+
   <!-- ============ 右下角专属署名印记（桌面端净屏仍保留） ============ -->
   <div class="author-seal" aria-label="作者署名 Justin_Fu">
     <span class="author-seal__mark" aria-hidden="true">✦</span>
@@ -590,8 +601,19 @@
         </button>
         <button class="btn btn--ghost" id="start-demo">
           <span class="btn__demo-desktop">无摄像头漫游</span>
-          <span class="btn__demo-mobile"><b>直接触控畅玩</b><small>单手旋转 · 点照片 · 手指写荧光字</small></span>
+          <span class="btn__demo-mobile"><b>无摄像头触控</b><small>单手旋转 · 点照片 · 手指写荧光字</small></span>
         </button>
+      </div>
+
+      <div class="intro-record-bar">
+        <label class="intro-record-switch" for="intro-record-toggle">
+          <input type="checkbox" id="intro-record-toggle">
+          <span class="intro-record-switch__track" aria-hidden="true"><i></i></span>
+          <span class="intro-record-switch__copy">
+            <b>进入后自动录屏（可选）</b>
+            <small>默认关闭；进入后也可在右上角或画布随时点「开始录屏」手动录制</small>
+          </span>
+        </label>
       </div>
 
       <div class="load-status" id="load-status"><i></i><span id="load-status-text">正在准备手势识别…</span></div>

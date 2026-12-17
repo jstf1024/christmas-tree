@@ -142,6 +142,7 @@ let delayFeedback = null;
 let delayWet = null;
 let analyser = null;
 let localAnalyser = null;
+let recordDest = null;
 let freqData = null;
 
 // 本地音频元素（单例复用，永不重复 createMediaElementSource）
@@ -263,6 +264,9 @@ function ensureContext() {
 
   masterGain.connect(analyser);
   analyser.connect(ctx.destination);
+  if (recordDest) {
+    try { masterGain.connect(recordDest); } catch (e) {}
+  }
 
   ctx.addEventListener("statechange", () => {
     state.unlocked = ctx.state === "running";
@@ -886,6 +890,19 @@ export function getAudioBeatInfo() {
 
 export function getAudioEnergy() {
   return getAudioBeatInfo().energy;
+}
+
+/** 供屏幕录制混流使用的音频 MediaStream（不打断正常外放） */
+export function getAudioRecordStream() {
+  const c = ensureContext();
+  if (!c || typeof c.createMediaStreamDestination !== "function") return null;
+  if (!recordDest) {
+    recordDest = c.createMediaStreamDestination();
+    if (masterGain) {
+      try { masterGain.connect(recordDest); } catch (e) {}
+    }
+  }
+  return recordDest.stream;
 }
 
 // 首次用户交互时自动尝试解锁 AudioContext（不强行开声，保证点击后随时可播放/出音效）

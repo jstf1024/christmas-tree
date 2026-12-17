@@ -45,6 +45,18 @@ npm-debug.log*
 # ===== 本地工作区数据 =====
 .workbuddy/
 
+# ===== 私人照片子目录与静态打包产物（不提交到 GitHub） =====
+photos/
+photos.json
+dist/
+.netlify/
+
 # ===== 训练数据备份（含个人手势样本，默认不提交） =====
 *xmas-gesture*.json
 *gesture-data*.json
+# ===== Netlify 静态打包产物与私有照片 =====
+netlify-bundle/
+netlify-drop.zip
+private-photos/
+photos/
+photos.json

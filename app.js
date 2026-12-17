@@ -16,6 +16,9 @@ import {
 import {
   setWishText, setWishPalette, clearWishText, getWishTextState,
 } from "./wish-text-3d.js";
+import {
+  startRecording, toggleRecording, getRecorderState, isRecorderSupported,
+} from "./recorder.js";
 
 console.log("✅ app.js loaded");
 
@@ -33,8 +36,15 @@ const els = {
   cameraPanel: $("camera-panel"),
   cameraClose: $("camera-close"),
   cameraToggle: $("camera-toggle"),
+  videoWrap: $("video-wrap"),
   webcam: $("webcam"),
   overlay: $("hand-overlay"),
+  introRecordToggle: $("intro-record-toggle"),
+  recordBtn: $("record-btn"),
+  recordBtnLabel: $("record-btn-label"),
+  recordFloatBtn: $("record-float-btn"),
+  recordFloatLabel: $("record-float-label"),
+  canvasRecordBtn: $("canvas-record-btn"),
   handCount: $("hand-count"),
   tracking: $("camera-tracking"),
   videoPlaceholder: $("video-placeholder"),
@@ -147,8 +157,8 @@ function isMobileViewport() {
 function syncMobileIntroCopy() {
   if (!els.startLabel || !els.startCameraSub) return;
   if (isMobileViewport()) {
-    if (!stream) els.startLabel.textContent = "架起手机开前置手势";
-    els.startCameraSub.textContent = "HTTPS 链接下支持前置手势隔空点亮";
+    if (!stream) els.startLabel.textContent = "开启摄像头手势";
+    els.startCameraSub.textContent = "竖屏前置手势捕捉 · 隔空点亮这棵树";
   } else {
     if (!stream) els.startLabel.textContent = "开启摄像头";
     els.startCameraSub.textContent = "用手势点亮这棵树";
@@ -380,7 +390,7 @@ bus.on("ui:toast", ({ msg, dur }) => showToast(msg, dur));
    一·五、题字（To: xxx）—— 编辑 / 自适应字号 / 本地保存
    ============================================================ */
 const DEDICATION_KEY = "xmas-dedication-v1";
-let dedicationText = "亲爱的";
+let dedicationText = "三镖客";
 
 // 依据字数与中文占比计算合适的字号，保证长文本不会撑破容器或遮挡圣诞树
 function fitName(el, text) {
@@ -461,8 +471,8 @@ window.addEventListener("resize", () => {
 
 // 初始化：读取本地保存的题字
 (() => {
-  let saved = "亲爱的";
-  try { saved = localStorage.getItem(DEDICATION_KEY) ?? "亲爱的"; } catch (e) { /* 忽略 */ }
+  let saved = "三镖客";
+  try { saved = localStorage.getItem(DEDICATION_KEY) ?? "三镖客"; } catch (e) { /* 忽略 */ }
   applyDedication(saved);
 })();
 
@@ -499,7 +509,7 @@ async function loadHandModel() {
     modelOk = true;
     setStatus(
       isMobileViewport()
-        ? "手势识别已就绪 · 推荐直接触控畅玩或开前置手势"
+        ? "手势识别已就绪 · 点击开启手机前置手势捕捉"
         : "手势识别已就绪 · 点击开启摄像头",
       "ready"
     );
@@ -2087,18 +2097,38 @@ function enterExperience(withCamera) {
   }
   setTimeout(() => { els.intro.style.display = "none"; }, 1000);
   showWelcomeOnce();
+
+  // 若开场界面勾选了「进入后自动录屏」，进入体验后自动开启全场景合成录制
+  if (els.introRecordToggle?.checked) {
+    setTimeout(() => {
+      if (!getRecorderState().recording) startRecording();
+    }, 260);
+  }
+}
+
+function syncCameraAspectRatio() {
+  const vw = els.webcam?.videoWidth || 0;
+  const vh = els.webcam?.videoHeight || 0;
+  if (!vw || !vh) return;
+  if (els.overlay.width !== vw || els.overlay.height !== vh) {
+    els.overlay.width = vw;
+    els.overlay.height = vh;
+  }
+  if (els.videoWrap) {
+    els.videoWrap.style.aspectRatio = `${vw} / ${vh}`;
+  }
 }
 
 async function startCamera() {
   if (stream) { enterExperience(true); startLoop(); return; }
 
-  const defaultCamLabel = isMobileViewport() ? "架起手机开前置手势" : "开启摄像头";
+  const defaultCamLabel = isMobileViewport() ? "开启摄像头手势" : "开启摄像头";
 
   // 摄像头 HTTPS 安全上下文检测（手机端非 HTTPS 局域网 HTTP 友好降级到流畅触控模式）
   if (!window.isSecureContext || !navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
     enterExperience(false);
     showToast(
-      "当前为非 HTTPS 链接，手机浏览器会拦截摄像头；已为你切入流畅触控模式，使用 GitHub Pages 等 HTTPS 链接即可开启手机前置手势",
+      "当前为非 HTTPS 链接，手机浏览器会拦截摄像头；已为你切入流畅触控模式，使用 HTTPS 链接即可开启手机前置手势",
       6200
     );
     els.startLabel.textContent = defaultCamLabel;
@@ -2118,20 +2148,35 @@ async function startCamera() {
   }
 
   els.startLabel.textContent = "正在开启…";
+  const isPortrait = window.innerHeight > window.innerWidth;
+  const primaryConstraints = {
+    video: {
+      facingMode: { ideal: "user" },
+      width: { ideal: isPortrait ? 360 : 480 },
+      height: { ideal: isPortrait ? 480 : 360 },
+      frameRate: { ideal: 30, min: 15 },
+    },
+    audio: false,
+  };
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: "user",
-        width: { ideal: 480 },
-        height: { ideal: 360 },
-        frameRate: { ideal: 30, min: 20 },
-      },
-      audio: false,
-    });
+    try {
+      stream = await navigator.mediaDevices.getUserMedia(primaryConstraints);
+    } catch (firstErr) {
+      // 某些手机浏览器/webview 对宽高质量或帧率约束较严格，降级用最简前置请求重试一次
+      if (firstErr?.name === "OverconstrainedError" || firstErr?.name === "NotFoundError") {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });
+      } else {
+        throw firstErr;
+      }
+    }
+    els.webcam.setAttribute("playsinline", "");
+    els.webcam.setAttribute("webkit-playsinline", "");
+    els.webcam.muted = true;
     els.webcam.srcObject = stream;
     await els.webcam.play();
-    els.overlay.width = els.webcam.videoWidth || 480;
-    els.overlay.height = els.webcam.videoHeight || 360;
+    syncCameraAspectRatio();
+    els.webcam.addEventListener("loadedmetadata", syncCameraAspectRatio, { once: true });
+    els.webcam.addEventListener("resize", syncCameraAspectRatio);
     els.webcam.classList.add("is-playing");
     lastVideoTime = -1;
     enterExperience(true);
@@ -2183,6 +2228,66 @@ els.cameraClose.addEventListener("click", () => {
   els.cameraToggle?.classList.remove("is-active");
 });
 
+// 点击摄像头画面可在标准/放大预览之间切换，方便手机端对齐手势
+els.videoWrap?.addEventListener("click", () => {
+  els.cameraPanel?.classList.toggle("is-expanded");
+});
+
+// ---- 全局录屏控制（开始界面预设 + 所有界面顶栏/画布/净屏浮标控制） ----
+function formatRecTime(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const m = String(Math.floor(sec / 60)).padStart(2, "0");
+  const s = String(sec % 60).padStart(2, "0");
+  return `${m}:${s}`;
+}
+
+function syncRecorderUI(st = getRecorderState()) {
+  const active = !!st.recording;
+  const stopping = !!st.stopping;
+  const timeStr = formatRecTime(st.elapsedMs || 0);
+  root.classList.toggle("is-recording", active);
+
+  if (els.recordBtn) {
+    els.recordBtn.classList.toggle("is-recording", active);
+    els.recordBtn.disabled = stopping;
+  }
+  if (els.recordBtnLabel) {
+    els.recordBtnLabel.textContent = stopping ? "保存中…" : (active ? `停止 ${timeStr}` : "开始录屏");
+  }
+  if (els.canvasRecordBtn) {
+    els.canvasRecordBtn.classList.toggle("is-recording", active);
+    els.canvasRecordBtn.disabled = stopping;
+    els.canvasRecordBtn.textContent = stopping ? "保存中…" : (active ? `■ 停止 ${timeStr}` : "● 开始录屏");
+  }
+  if (els.recordFloatBtn) {
+    els.recordFloatBtn.classList.toggle("is-recording", active);
+    els.recordFloatBtn.disabled = stopping;
+  }
+  if (els.recordFloatLabel) {
+    els.recordFloatLabel.textContent = stopping
+      ? "正在保存视频…"
+      : (active ? `REC ${timeStr} · 点击停止保存` : "开始录屏");
+  }
+}
+
+if (!isRecorderSupported()) {
+  if (els.introRecordToggle) {
+    els.introRecordToggle.disabled = true;
+    els.introRecordToggle.closest(".intro-record-bar")?.classList.add("is-unsupported");
+  }
+  [els.recordBtn, els.recordFloatBtn, els.canvasRecordBtn].forEach((btn) => {
+    if (!btn) return;
+    btn.classList.add("is-unsupported");
+    btn.title = "当前浏览器不支持网页录屏，建议使用 Chrome / Edge / Safari";
+  });
+}
+bus.on("recorder:state", syncRecorderUI);
+syncRecorderUI();
+
+els.recordBtn?.addEventListener("click", () => { toggleRecording(); });
+els.recordFloatBtn?.addEventListener("click", () => { toggleRecording(); });
+els.canvasRecordBtn?.addEventListener("click", () => { toggleRecording(); });
+
 // 净屏观赏：顶栏按钮 + 右上角退出按钮（看得见的入口，不必记快捷键）
 function enterCinema() {
   dismissWelcome();           // 主动进净屏即视为已了解引导，收起并记住
@@ -2214,6 +2319,8 @@ document.addEventListener("fullscreenchange", () => {
 function startLoop() {
   if (loopRunning) return;
   loopRunning = true;
+  let lastDetectAt = 0;
+  let detectCostMs = 0;
 
   function frame(t) {
     requestAnimationFrame(frame);
@@ -2223,15 +2330,26 @@ function startLoop() {
       if (gesture.grabMode === "gesture") updateGesturePhotoGrab(t);
       return;
     }
+
+    // 移动端自适应推理间隔：若设备推理较慢（>34ms），自动降到约 18~20fps 推理，确保 3D 树与录屏丝滑不卡顿
+    if (isMobileViewport() && detectCostMs > 34 && t - lastDetectAt < 50) {
+      if (gesture.grabMode === "gesture") updateGesturePhotoGrab(t);
+      return;
+    }
+
     lastVideoTime = els.webcam.currentTime;
+    syncCameraAspectRatio();
 
     let results;
+    const t0 = performance.now();
     try {
       results = handLandmarker.detectForVideo(els.webcam, t);
     } catch (e) {
       console.error("detectForVideo", e);
       return;
     }
+    detectCostMs = detectCostMs * 0.7 + (performance.now() - t0) * 0.3;
+    lastDetectAt = t;
 
     const landmarks = updateGesture(results);
     drawOverlay(landmarks);

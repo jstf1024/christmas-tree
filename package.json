@@ -6,7 +6,9 @@
   "private": false,
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "build": "node build-netlify.js",
+    "deploy:netlify": "node build-netlify.js && npx --yes netlify-cli deploy --prod --dir=netlify-bundle"
   },
   "keywords": [
     "threejs",
