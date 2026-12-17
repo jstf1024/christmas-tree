@@ -141,6 +141,7 @@ let delayFilter = null;
 let delayFeedback = null;
 let delayWet = null;
 let analyser = null;
+let localAnalyser = null;
 let freqData = null;
 
 // 本地音频元素（单例复用，永不重复 createMediaElementSource）
@@ -171,8 +172,30 @@ let nextBassTime = 0;
 const LOOKAHEAD_MS = 45;
 const SCHEDULE_AHEAD_S = 0.16;
 
-// 实时能量平滑值
+// 实时能量与节拍脉冲平滑状态（同一帧内多个调用方共享采样结果，避免单帧双倍衰减与重复 FFT）
+let lastBeatSampleMs = -1;
 let smoothEnergy = 0;
+let smoothBass = 0;
+let smoothMid = 0;
+let smoothHigh = 0;
+let bassHistory = new Float32Array(28);
+let bassHistIdx = 0;
+let bassHistFilled = 0;
+let prevBassBins = new Float32Array(12);
+let beatPulse = 0;
+let lastBeatAt = 0;
+let beatIntervals = [];
+let estimatedBpm = 0;
+const beatInfo = {
+  energy: 0,
+  bass: 0,
+  mid: 0,
+  high: 0,
+  pulse: 0,
+  bpm: 0,
+  playing: false,
+  source: "synth",
+};
 
 // 异步播放操作令牌：防止连点播放/暂停/切歌/导入时旧 Promise 覆盖新状态或双轨重叠
 let playOpToken = 0;
@@ -227,9 +250,16 @@ function ensureContext() {
   sfxGain.connect(delayNode);
 
   analyser = ctx.createAnalyser();
-  analyser.fftSize = 128;
-  analyser.smoothingTimeConstant = 0.78;
+  analyser.fftSize = 512;
+  analyser.smoothingTimeConstant = 0.62;
   freqData = new Uint8Array(analyser.frequencyBinCount);
+
+  // 本地导入音频专用节拍分析器（位于音量控制前，动态范围更宽、时间常数更短，避免高响度流行曲低频饱和失灵）
+  localAnalyser = ctx.createAnalyser();
+  localAnalyser.fftSize = 512;
+  localAnalyser.minDecibels = -80;
+  localAnalyser.maxDecibels = -10;
+  localAnalyser.smoothingTimeConstant = 0.32;
 
   masterGain.connect(analyser);
   analyser.connect(ctx.destination);
@@ -394,8 +424,9 @@ function ensureLocalAudioConnected() {
   const el = ensureLocalAudioElement();
   if (!localMediaSource) {
     localMediaSource = c.createMediaElementSource(el);
-    // 本地音频直接进 masterGain，不叠加回声以免原本混音浑浊
+    // 本地音频直接进 masterGain，同时旁路到 localAnalyser 提取纯净节拍（不受音量/音效污染）
     localMediaSource.connect(masterGain);
+    if (localAnalyser) localMediaSource.connect(localAnalyser);
   }
   return true;
 }
@@ -506,6 +537,16 @@ export async function loadLocalAudioFile(file) {
     try { URL.revokeObjectURL(localObjectUrl); } catch (e) {}
     localObjectUrl = null;
   }
+
+  // 新导入本地音频时重置节拍历史，避免上一首歌的 BPM 残留
+  bassHistory.fill(0);
+  prevBassBins.fill(0);
+  bassHistIdx = 0;
+  bassHistFilled = 0;
+  beatPulse = 0;
+  lastBeatAt = 0;
+  beatIntervals.length = 0;
+  estimatedBpm = 0;
 
   localObjectUrl = URL.createObjectURL(file);
   localFileName = file.name.replace(/\.[^.]+$/, "");
@@ -637,6 +678,14 @@ export function playSfx(type) {
     // 清脆单音星铃
     chimeTone(1760.0, t, 0.24, 0.11);
     chimeTone(2637.0, t + 0.012, 0.16, 0.045);
+  } else if (type === "color-pick") {
+    // 隔空选色清脆风铃确认音（E6 - B6 双星铃）
+    chimeTone(1318.5, t, 0.26, 0.12);
+    chimeTone(1975.5, t + 0.055, 0.34, 0.13);
+  } else if (type === "size-pick") {
+    // 笔触大小切换轻灵音（A5 - E6）
+    chimeTone(880.0, t, 0.2, 0.11);
+    chimeTone(1318.5, t + 0.045, 0.26, 0.12);
   } else if (type === "spin-warp") {
     // 圣诞树加速飞旋切入写字画布：上升魔法旋风 + 星辉扫频
     const g = ctx.createGain();
@@ -720,23 +769,123 @@ bus.on("sfx:play", (payload) => {
   if (payload && payload.type) playSfx(payload.type);
 });
 
-/* --------------------- 实时音频能量（0..1，无音乐平滑归零） --------------------- */
-export function getAudioEnergy() {
-  if (!analyser || !freqData || !ctx || ctx.state !== "running" || state.muted || !state.playing) {
-    smoothEnergy *= 0.88;
-    if (smoothEnergy < 0.002) smoothEnergy = 0;
-    return smoothEnergy;
+/* --------------------- 实时音频能量与多频段节拍检测（0..1，无音乐平滑归零） --------------------- */
+export function getAudioBeatInfo() {
+  const nowMs = performance.now();
+  // 同一渲染帧内（< 10ms）若已采样（如 main.js 与 app.js EQ 条同帧调用），直接复用缓存，避免衰减速度加倍与历史窗口错乱
+  if (lastBeatSampleMs >= 0 && nowMs - lastBeatSampleMs < 10) {
+    return beatInfo;
   }
-  analyser.getByteFrequencyData(freqData);
-  // 取中低频到中高频核心听感区（bin 1..36）
-  const end = Math.min(36, freqData.length);
-  let sum = 0;
-  for (let i = 1; i < end; i++) sum += freqData[i];
-  const avg = sum / Math.max(1, end - 1) / 255;
-  const raw = Math.min(1, avg * 1.85);
-  const alpha = raw > smoothEnergy ? 0.28 : 0.12;
-  smoothEnergy += (raw - smoothEnergy) * alpha;
-  return smoothEnergy;
+  lastBeatSampleMs = nowMs;
+
+  const activeAnalyser = (state.source === "local" && localAnalyser) ? localAnalyser : analyser;
+  if (!activeAnalyser || !freqData || !ctx || ctx.state !== "running" || state.muted || !state.playing) {
+    smoothEnergy *= 0.86;
+    smoothBass *= 0.84;
+    smoothMid *= 0.86;
+    smoothHigh *= 0.86;
+    beatPulse *= 0.82;
+    if (smoothEnergy < 0.002) smoothEnergy = 0;
+    if (smoothBass < 0.002) smoothBass = 0;
+    if (smoothMid < 0.002) smoothMid = 0;
+    if (smoothHigh < 0.002) smoothHigh = 0;
+    if (beatPulse < 0.003) beatPulse = 0;
+    beatInfo.energy = smoothEnergy;
+    beatInfo.bass = smoothBass;
+    beatInfo.mid = smoothMid;
+    beatInfo.high = smoothHigh;
+    beatInfo.pulse = beatPulse;
+    beatInfo.bpm = estimatedBpm;
+    beatInfo.playing = false;
+    beatInfo.source = state.source;
+    return beatInfo;
+  }
+
+  activeAnalyser.getByteFrequencyData(freqData);
+  const binCount = freqData.length; // 256 bins (fftSize=512, ~86Hz/bin @44.1kHz)
+
+  // 低频鼓点区（bin 0..9，约 0~780Hz）：采用平方功率 + 正向频谱通量，彻底避免高响度曲目顶格饱和
+  let bassLinSum = 0;
+  let bassPowSum = 0;
+  let bassFlux = 0;
+  const bassEnd = Math.min(10, binCount);
+  for (let i = 0; i < bassEnd; i++) {
+    const n = freqData[i] / 255;
+    const p = n * n;
+    bassLinSum += n;
+    bassPowSum += p;
+    const diff = p - prevBassBins[i];
+    if (diff > 0) bassFlux += diff;
+    prevBassBins[i] = p;
+  }
+  const rawBass = Math.min(1, (bassLinSum / Math.max(1, bassEnd)) * 1.25);
+  const bassMetric = (bassPowSum / Math.max(1, bassEnd)) * 0.65 + (bassFlux / Math.max(1, bassEnd)) * 1.85;
+
+  // 中频人声/主旋律区（bin 10..48）
+  let midSum = 0;
+  const midEnd = Math.min(48, binCount);
+  for (let i = 10; i < midEnd; i++) midSum += freqData[i];
+  const rawMid = Math.min(1, (midSum / Math.max(1, midEnd - 10) / 255) * 1.65);
+
+  // 高频镲片/星光泛音区（bin 48..140）
+  let highSum = 0;
+  const highEnd = Math.min(140, binCount);
+  for (let i = 48; i < highEnd; i++) highSum += freqData[i];
+  const rawHigh = Math.min(1, (highSum / Math.max(1, highEnd - 48) / 255) * 1.9);
+
+  // 综合听感能量
+  const rawEnergy = Math.min(1, rawBass * 0.45 + rawMid * 0.38 + rawHigh * 0.17);
+
+  // 自适应低频瞬态节拍检测（动态功率基线 + 正向频谱通量 + 190ms 防抖）
+  let histAvg = 0;
+  for (let i = 0; i < bassHistFilled; i++) histAvg += bassHistory[i];
+  histAvg = bassHistFilled > 0 ? histAvg / bassHistFilled : bassMetric;
+
+  bassHistory[bassHistIdx] = bassMetric;
+  bassHistIdx = (bassHistIdx + 1) % bassHistory.length;
+  if (bassHistFilled < bassHistory.length) bassHistFilled++;
+
+  const onset = bassMetric - histAvg;
+  const isBeat =
+    bassMetric > 0.055 &&
+    onset > Math.max(0.032, histAvg * 0.32) &&
+    nowMs - lastBeatAt > 190;
+
+  if (isBeat) {
+    const gap = nowMs - lastBeatAt;
+    lastBeatAt = nowMs;
+    const strength = Math.min(1, 0.55 + onset * 2.4);
+    beatPulse = Math.max(beatPulse, strength);
+    if (gap >= 260 && gap <= 1400) {
+      beatIntervals.push(gap);
+      if (beatIntervals.length > 8) beatIntervals.shift();
+      const meanGap = beatIntervals.reduce((a, b) => a + b, 0) / beatIntervals.length;
+      estimatedBpm = Math.round(Math.max(55, Math.min(190, 60000 / meanGap)));
+    }
+  } else {
+    // 利落衰减，保证鼓点一下一弹，旋转速度与星光呼吸节奏分明
+    beatPulse *= 0.86;
+    if (beatPulse < 0.004) beatPulse = 0;
+  }
+
+  smoothBass += (rawBass - smoothBass) * (rawBass > smoothBass ? 0.42 : 0.16);
+  smoothMid += (rawMid - smoothMid) * (rawMid > smoothMid ? 0.34 : 0.15);
+  smoothHigh += (rawHigh - smoothHigh) * (rawHigh > smoothHigh ? 0.36 : 0.15);
+  smoothEnergy += (rawEnergy - smoothEnergy) * (rawEnergy > smoothEnergy ? 0.35 : 0.14);
+
+  beatInfo.energy = smoothEnergy;
+  beatInfo.bass = smoothBass;
+  beatInfo.mid = smoothMid;
+  beatInfo.high = smoothHigh;
+  beatInfo.pulse = beatPulse;
+  beatInfo.bpm = state.source === "synth" ? (TRACKS[state.trackIndex]?.bpm || 120) : estimatedBpm;
+  beatInfo.playing = true;
+  beatInfo.source = state.source;
+  return beatInfo;
+}
+
+export function getAudioEnergy() {
+  return getAudioBeatInfo().energy;
 }
 
 // 首次用户交互时自动尝试解锁 AudioContext（不强行开声，保证点击后随时可播放/出音效）

@@ -1,5 +1,5 @@
 // ============================================================
-// air-write.js — 专属手势写字画布（单指隔空荧光手写 + 鼠标/触屏仙女棒画笔）
+// air-write.js — 专属手势写字画布（右手捏合落墨/松开移位 + 鼠标/触屏仙女棒画笔）
 // 书写隔离：仅在 sceneMode === 'canvas' 时启用书写与准星；
 // 切回圣诞树时完整保留画作，下次切回仍在。
 // ============================================================
@@ -42,17 +42,31 @@ const strokes = [];
 let activeGestureStroke = null;
 let activeMouseStroke = null;
 
-// 食指 EMA 平滑与抬笔防抖
+// 右手画布光标极低延迟平滑状态
 let smoothX = null;
 let smoothY = null;
-let lastPointSeenAt = 0;
 let lastGesturePt = null;
-const LIFT_DELAY_MS = 180;
-const EMA_ALPHA = 0.42;
+const EMA_ALPHA = 0.78;
 
-// 画布内悬停指尖准星平滑位置（仅 canvas 态且检测到手时显示）
+// 画布内右手悬停准星平滑位置（仅 canvas 态且检测到真实右手时显示）
 let hoverX = null;
 let hoverY = null;
+
+// 右手食指隔空选色状态（同时保留工具栏悬停选色 + 左手滑动极速切色/笔触大小）
+const GAZE_HOLD_MS = 480;
+const SWATCH_HIT_PAD = 10;
+const TOOLBAR_GUARD_PAD = 14;
+let gazeSwatchEl = null;
+let gazeSwatchKey = null;
+let gazeStartAt = 0;
+let gazeProgress = 0;
+let gazeCommittedKey = null;
+let prevRightMode = "none";
+let suppressStrokeUntilRelease = false;
+let toolbarEl = null;
+let swatchEls = [];
+let widthBtnEls = [];
+const flashTimers = new WeakMap();
 
 // 鼠标/触摸绘制状态
 let pointerDownId = null;
@@ -211,60 +225,208 @@ function finishGestureStroke() {
   }
 }
 
-/** 每帧读取手势 store：仅在专属写字画布（sceneMode === 'canvas'）中启用食指隔空落笔 */
+function refreshToolbarDom() {
+  toolbarEl = document.getElementById("write-toolbar");
+  swatchEls = toolbarEl
+    ? [...toolbarEl.querySelectorAll(".write-color, .magic-swatch[data-color]")]
+    : [];
+  widthBtnEls = toolbarEl
+    ? [...toolbarEl.querySelectorAll(".write-width-btn[data-width]")]
+    : [];
+}
+
+function clearGazeHover() {
+  if (gazeSwatchEl) {
+    gazeSwatchEl.classList.remove("is-gaze-hover");
+    gazeSwatchEl.style.removeProperty("--gaze-p");
+  }
+  gazeSwatchEl = null;
+  gazeSwatchKey = null;
+  gazeStartAt = 0;
+  gazeProgress = 0;
+  gazeCommittedKey = null;
+}
+
+function flashSwatchConfirm(el) {
+  if (!el) return;
+  el.classList.remove("is-gaze-confirmed");
+  void el.offsetWidth;
+  el.classList.add("is-gaze-confirmed");
+  const prev = flashTimers.get(el);
+  if (prev) clearTimeout(prev);
+  flashTimers.set(el, setTimeout(() => {
+    el.classList.remove("is-gaze-confirmed");
+  }, 460));
+}
+
+function isPointInToolbar(px, py) {
+  if (!toolbarEl) refreshToolbarDom();
+  if (!toolbarEl) return false;
+  const r = toolbarEl.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return false;
+  return (
+    px >= r.left - TOOLBAR_GUARD_PAD &&
+    px <= r.right + TOOLBAR_GUARD_PAD &&
+    py >= r.top - TOOLBAR_GUARD_PAD &&
+    py <= r.bottom + TOOLBAR_GUARD_PAD
+  );
+}
+
+function findHoveredSwatch(px, py) {
+  if (!swatchEls.length) refreshToolbarDom();
+  let best = null;
+  let bestDist = Infinity;
+  for (const el of swatchEls) {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    if (
+      px >= r.left - SWATCH_HIT_PAD &&
+      px <= r.right + SWATCH_HIT_PAD &&
+      py >= r.top - SWATCH_HIT_PAD &&
+      py <= r.bottom + SWATCH_HIT_PAD
+    ) {
+      const cx = (r.left + r.right) * 0.5;
+      const cy = (r.top + r.bottom) * 0.5;
+      const d = Math.hypot(px - cx, py - cy);
+      if (d < bestDist) {
+        bestDist = d;
+        best = el;
+      }
+    }
+  }
+  return best;
+}
+
+function commitGazeColor(el, px, py) {
+  const key = el?.dataset?.color;
+  if (!key || !COLOR_MAP[key]) return;
+  const changed = config.colorKey !== key;
+  setWriteColor(key);
+  flashSwatchConfirm(el);
+  bus.emit("sfx:play", { type: "color-pick" });
+  spawnSparks(px, py, key, 10);
+  if (changed) {
+    bus.emit("ui:toast", { msg: `已切换星光笔色：${getColor(key).name} ✦`, dur: 1200 });
+  }
+}
+
+/** 每帧读取专属右手态（仅 sceneMode === 'canvas'）：右手松开移位+悬停选色，拇指食指捏合落墨，双手食指交叉撤销时自动停笔 */
 function updateGestureWriting(nowMs) {
   if (!isCanvasActive()) {
     if (activeGestureStroke) finishGestureStroke();
+    clearGazeHover();
     hoverX = null;
     hoverY = null;
+    prevRightMode = "none";
+    suppressStrokeUntilRelease = false;
     return;
   }
 
-  // 更新画布内轻巧指尖准星坐标（只要检测到手且非双手张开返回中）
-  if (gesture.handPresent && !gesture.bothOpen) {
-    const tx = (gesture.point ? gesture.pointX : gesture.indexX) * width;
-    const ty = (gesture.point ? gesture.pointY : gesture.indexY) * height;
-    if (hoverX === null || hoverY === null) {
-      hoverX = tx;
-      hoverY = ty;
-    } else {
-      hoverX += (tx - hoverX) * 0.45;
-      hoverY += (ty - hoverY) * 0.45;
-    }
-  } else {
-    hoverX = null;
-    hoverY = null;
-  }
-
-  const isPointing =
+  const rightActive =
     config.gestureEnabled &&
-    gesture.handPresent &&
-    gesture.point &&
-    gesture.mode === "point" &&
-    !gesture.bothOpen &&
+    gesture.canvasRightPresent &&
+    (gesture.canvasRightMode === "move" || gesture.canvasRightMode === "draw") &&
+    !gesture.peaceActive &&
     !gesture.prayerActive &&
-    !gesture.pinch &&
+    !gesture.canvasUndoActive &&
     gesture.grabbedPhotoId === null;
 
-  if (isPointing) {
-    const rawX = gesture.pointX * width;
-    const rawY = gesture.pointY * height;
-    lastPointSeenAt = nowMs;
+  if (!rightActive) {
+    if (activeGestureStroke) finishGestureStroke();
+    clearGazeHover();
+    hoverX = null;
+    hoverY = null;
+    prevRightMode = "none";
+    suppressStrokeUntilRelease = false;
+    return;
+  }
 
+  const mode = gesture.canvasRightMode; // 'move' | 'draw'
+  const rawX = gesture.canvasRightX * width;
+  const rawY = gesture.canvasRightY * height;
+
+  // 极低延迟跟手平滑（app.js 侧已做速度自适应平滑，此处用 0.82 避免二次叠加滞后）
+  if (hoverX === null || hoverY === null) {
+    hoverX = rawX;
+    hoverY = rawY;
+  } else {
+    const jump = Math.hypot(rawX - hoverX, rawY - hoverY);
+    if (jump > Math.max(120, Math.min(width, height) * 0.2)) {
+      hoverX = rawX;
+      hoverY = rawY;
+    } else {
+      hoverX += (rawX - hoverX) * 0.82;
+      hoverY += (rawY - hoverY) * 0.82;
+    }
+  }
+
+  const px = hoverX;
+  const py = hoverY;
+  const hitSwatch = findHoveredSwatch(px, py);
+  const inToolbar = !!hitSwatch || isPointInToolbar(px, py);
+  const justStartedDraw = mode === "draw" && prevRightMode !== "draw";
+
+  // 松开捏合离开写字态后，解除工具栏落墨屏蔽标记
+  if (mode !== "draw") {
+    suppressStrokeUntilRelease = false;
+  }
+
+  // —— 双通道隔空选色（仅右手食指在颜色圆点热区内） ——
+  if (hitSwatch) {
+    const key = hitSwatch.dataset.color || "";
+    if (gazeSwatchEl !== hitSwatch) {
+      clearGazeHover();
+      gazeSwatchEl = hitSwatch;
+      gazeSwatchKey = key;
+      gazeStartAt = nowMs;
+      gazeProgress = 0;
+      hitSwatch.classList.add("is-gaze-hover");
+      hitSwatch.style.setProperty("--gaze-p", "0");
+    }
+
+    if (justStartedDraw) {
+      // 通道 2：指到颜色圆点时轻捏确认 → 立即选色，且本次不向画布落墨
+      suppressStrokeUntilRelease = true;
+      gazeCommittedKey = key;
+      gazeProgress = 1;
+      hitSwatch.style.setProperty("--gaze-p", "1");
+      commitGazeColor(hitSwatch, px, py);
+    } else if (mode === "move") {
+      // 通道 1：松开移位悬停停留 480ms → 自动选色
+      const elapsed = nowMs - gazeStartAt;
+      gazeProgress = Math.min(1, Math.max(0, elapsed / GAZE_HOLD_MS));
+      hitSwatch.style.setProperty("--gaze-p", gazeProgress.toFixed(3));
+      if (elapsed >= GAZE_HOLD_MS && gazeCommittedKey !== key) {
+        gazeCommittedKey = key;
+        commitGazeColor(hitSwatch, px, py);
+      }
+    }
+  } else {
+    clearGazeHover();
+    // 若在底部工具栏其他区域内开始捏合落墨，也屏蔽本次落墨，防止点工具栏误画一条线
+    if (justStartedDraw && inToolbar) {
+      suppressStrokeUntilRelease = true;
+    }
+  }
+
+  // —— 捏合落墨 / 松开抬笔断笔 ——
+  const shouldDraw = mode === "draw" && !suppressStrokeUntilRelease && !inToolbar;
+
+  if (shouldDraw) {
     if (smoothX === null || smoothY === null) {
-      smoothX = rawX;
-      smoothY = rawY;
+      smoothX = px;
+      smoothY = py;
     } else {
       // 单帧大跳变判定（> 屏幕最小边 18%）：自动断笔重起，避免跨屏连直线
       const jumpLimit = Math.max(120, Math.min(width, height) * 0.18);
-      const rawJump = Math.hypot(rawX - smoothX, rawY - smoothY);
+      const rawJump = Math.hypot(px - smoothX, py - smoothY);
       if (rawJump > jumpLimit) {
         finishGestureStroke();
-        smoothX = rawX;
-        smoothY = rawY;
+        smoothX = px;
+        smoothY = py;
       } else {
-        smoothX += (rawX - smoothX) * EMA_ALPHA;
-        smoothY += (rawY - smoothY) * EMA_ALPHA;
+        smoothX += (px - smoothX) * EMA_ALPHA;
+        smoothY += (py - smoothY) * EMA_ALPHA;
       }
     }
 
@@ -272,15 +434,20 @@ function updateGestureWriting(nowMs) {
       activeGestureStroke = beginStroke(smoothX, smoothY);
       lastGesturePt = { x: smoothX, y: smoothY };
     } else {
-      if (appendPoint(activeGestureStroke, smoothX, smoothY, 3.0)) {
+      if (appendPoint(activeGestureStroke, smoothX, smoothY, 2.8)) {
         lastGesturePt = { x: smoothX, y: smoothY };
       }
     }
   } else if (activeGestureStroke) {
-    if (nowMs - lastPointSeenAt > LIFT_DELAY_MS) {
-      finishGestureStroke();
+    // 若在书写中误滑入底部工具栏，在抬笔断笔的同时锁定至本次松开捏合，防止滑出工具栏时又自动重连起笔
+    if (mode === "draw" && inToolbar) {
+      suppressStrokeUntilRelease = true;
     }
+    // 松开捏合（已含 app.js 侧 110ms 防抖与迟滞）或移入工具栏：立即优雅抬笔断笔
+    finishGestureStroke();
   }
+
+  prevRightMode = mode;
 }
 
 /* --------------------- 鼠标 / 触摸画笔 --------------------- */
@@ -428,42 +595,101 @@ function updateAndDrawSparks(dt) {
   ctx.restore();
 }
 
-function drawFingertipReticle(x, y, colorKey, isWriting, tSec) {
+function drawFingertipReticle(x, y, colorKey, isWriting, tSec, hoverProgress = 0) {
   const col = getColor(colorKey);
   const pulse = 0.5 + 0.5 * Math.sin(tSec * (isWriting ? 11 : 4.2));
   ctx.save();
   ctx.globalCompositeOperation = "lighter";
 
-  // 柔和星光中心晕
-  const glowR = isWriting ? 16 + pulse * 4 : 12 + pulse * 3;
-  const g = ctx.createRadialGradient(x, y, 0, x, y, glowR);
-  g.addColorStop(0, col.core);
-  g.addColorStop(0.4, col.mid);
-  g.addColorStop(1, "rgba(255,255,255,0)");
-  ctx.fillStyle = g;
-  ctx.beginPath();
-  ctx.arc(x, y, glowR, 0, Math.PI * 2);
-  ctx.fill();
+  if (isWriting) {
+    // 捏合落墨态：收缩亮起为实心当前笔色/香槟金仙女棒光核
+    const glowR = 17 + pulse * 4;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, glowR);
+    g.addColorStop(0, col.core);
+    g.addColorStop(0.38, col.mid);
+    g.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, glowR, 0, Math.PI * 2);
+    ctx.fill();
 
-  // 轻巧纤细星光环
-  const ringR = isWriting ? 10 + pulse * 2.5 : 14 + pulse * 2;
-  ctx.strokeStyle = isWriting ? col.core : col.mid;
-  ctx.globalAlpha = isWriting ? 0.92 : 0.62;
-  ctx.lineWidth = isWriting ? 1.6 : 1.15;
-  ctx.beginPath();
-  ctx.arc(x, y, ringR, 0, Math.PI * 2);
-  ctx.stroke();
+    // 实心高亮光核
+    ctx.fillStyle = col.core;
+    ctx.shadowColor = col.mid;
+    ctx.shadowBlur = 14;
+    ctx.globalAlpha = 0.98;
+    ctx.beginPath();
+    ctx.arc(x, y, 4.6 + pulse * 1.1, 0, Math.PI * 2);
+    ctx.fill();
 
-  // 四向优雅星芒
-  const arm = isWriting ? 6.5 : 5;
-  ctx.globalAlpha = isWriting ? 0.9 : 0.55;
-  ctx.lineWidth = 1.1;
-  ctx.beginPath();
-  ctx.moveTo(x - ringR - arm, y); ctx.lineTo(x - ringR + 2, y);
-  ctx.moveTo(x + ringR - 2, y); ctx.lineTo(x + ringR + arm, y);
-  ctx.moveTo(x, y - ringR - arm); ctx.lineTo(x, y - ringR + 2);
-  ctx.moveTo(x, y + ringR - 2); ctx.lineTo(x, y + ringR + arm);
-  ctx.stroke();
+    // 紧致星光内环
+    const ringR = 9.5 + pulse * 1.8;
+    ctx.strokeStyle = col.core;
+    ctx.globalAlpha = 0.9;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(x, y, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 四向星芒
+    const arm = 6.5;
+    ctx.globalAlpha = 0.92;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(x - ringR - arm, y); ctx.lineTo(x - ringR + 1.5, y);
+    ctx.moveTo(x + ringR - 1.5, y); ctx.lineTo(x + ringR + arm, y);
+    ctx.moveTo(x, y - ringR - arm); ctx.lineTo(x, y - ringR + 1.5);
+    ctx.moveTo(x, y + ringR - 1.5); ctx.lineTo(x, y + ringR + arm);
+    ctx.stroke();
+  } else {
+    // 移位悬停态：清晰空心星光瞄准光环（直观区分“移笔不落墨”）
+    const ringR = 14.5 + pulse * 1.8;
+
+    // 极轻柔外缘微晕（保持中心通透空心）
+    ctx.strokeStyle = col.glow;
+    ctx.globalAlpha = 0.45;
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.arc(x, y, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 清晰空心主环
+    ctx.strokeStyle = col.mid;
+    ctx.globalAlpha = 0.88;
+    ctx.lineWidth = 1.7;
+    ctx.beginPath();
+    ctx.arc(x, y, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 极细中心准星点
+    ctx.fillStyle = col.core;
+    ctx.globalAlpha = 0.72;
+    ctx.beginPath();
+    ctx.arc(x, y, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 四向细星芒刻度
+    const arm = 5.5;
+    ctx.strokeStyle = col.core;
+    ctx.globalAlpha = 0.65;
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(x - ringR - arm, y); ctx.lineTo(x - ringR + 2, y);
+    ctx.moveTo(x + ringR - 2, y); ctx.lineTo(x + ringR + arm, y);
+    ctx.moveTo(x, y - ringR - arm); ctx.lineTo(x, y - ringR + 2);
+    ctx.moveTo(x, y + ringR - 2); ctx.lineTo(x, y + ringR + arm);
+    ctx.stroke();
+
+    // 悬停选色蓄力弧（当指在色点上时同步在光环外缘绘制金色蓄力进度）
+    if (hoverProgress > 0.02) {
+      ctx.strokeStyle = "#ffe6a8";
+      ctx.globalAlpha = 0.95;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(x, y, ringR + 4.5, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * hoverProgress);
+      ctx.stroke();
+    }
+  }
 
   ctx.restore();
 }
@@ -495,9 +721,9 @@ function tick(nowMs) {
   updateAndDrawSparks(dt);
 
   if (activeGestureStroke && lastGesturePt) {
-    drawFingertipReticle(lastGesturePt.x, lastGesturePt.y, activeGestureStroke.colorKey, true, tSec);
+    drawFingertipReticle(lastGesturePt.x, lastGesturePt.y, activeGestureStroke.colorKey, true, tSec, 0);
   } else if (hasReticle) {
-    drawFingertipReticle(hoverX, hoverY, config.colorKey, false, tSec);
+    drawFingertipReticle(hoverX, hoverY, gazeSwatchKey || config.colorKey, false, tSec, gazeProgress);
   }
 }
 
@@ -528,6 +754,42 @@ export function setWriteWidth(key) {
   if (!WIDTH_MAP[key]) return;
   config.widthKey = key;
   emitState();
+}
+
+/** 供左手左右滑动调用：一划一切换笔色并触发对应色点光环闪烁反馈 */
+export function cycleWriteColor(step = 1) {
+  const len = WRITE_COLORS.length;
+  const curIdx = Math.max(0, WRITE_COLORS.findIndex((c) => c.key === config.colorKey));
+  const nextIdx = (curIdx + (step >= 0 ? 1 : -1) + len) % len;
+  const nextColor = WRITE_COLORS[nextIdx];
+  config.colorKey = nextColor.key;
+  emitState();
+  if (!swatchEls.length) refreshToolbarDom();
+  const targetEl = swatchEls.find((el) => el.dataset.color === nextColor.key);
+  if (targetEl) {
+    flashSwatchConfirm(targetEl);
+    const r = targetEl.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      spawnSparks((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5, nextColor.key, 8);
+    }
+  }
+  return nextColor;
+}
+
+/** 供左手向上滑动调用：一划一切换笔触大小（细 → 中 → 粗循环）并闪烁反馈 */
+export function cycleWriteWidth(step = 1) {
+  const len = WRITE_WIDTHS.length;
+  const curIdx = Math.max(0, WRITE_WIDTHS.findIndex((w) => w.key === config.widthKey));
+  const nextIdx = (curIdx + (step >= 0 ? 1 : -1) + len) % len;
+  const nextWidth = WRITE_WIDTHS[nextIdx];
+  config.widthKey = nextWidth.key;
+  emitState();
+  if (!widthBtnEls.length) refreshToolbarDom();
+  const targetEl = widthBtnEls.find((el) => el.dataset.width === nextWidth.key);
+  if (targetEl) {
+    flashSwatchConfirm(targetEl);
+  }
+  return nextWidth;
 }
 
 export function undoStroke() {
@@ -595,10 +857,10 @@ export function exportDrawingPNG() {
 
   // 右下角优雅落款
   octx.save();
-  octx.fillStyle = "rgba(255, 224, 160, 0.55)";
+  octx.fillStyle = "rgba(255, 224, 160, 0.48)";
   octx.font = '300 13px "Cormorant Garamond", "Songti SC", serif';
   octx.textAlign = "right";
-  octx.fillText("A Christmas Wish · 2026 ✦", width - 26, height - 22);
+  octx.fillText("A Christmas Wish · 2026  ·  ✦ Justin_Fu", width - 26, height - 22);
   octx.restore();
 
   const a = document.createElement("a");
@@ -612,6 +874,7 @@ export function initAirWrite(canvasEl) {
   canvas = canvasEl || document.getElementById("write-canvas");
   if (!canvas) return null;
   ctx = canvas.getContext("2d");
+  refreshToolbarDom();
   syncCanvasPointerEvents();
 
   resize();
@@ -633,10 +896,15 @@ export function initAirWrite(canvasEl) {
     }
     if (!isCanvasActive()) {
       finishGestureStroke();
+      clearGazeHover();
       activeMouseStroke = null;
       pointerDownId = null;
       hoverX = null;
       hoverY = null;
+      prevRightMode = "none";
+      suppressStrokeUntilRelease = false;
+    } else {
+      refreshToolbarDom();
     }
     syncCanvasPointerEvents();
     emitState();

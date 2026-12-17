@@ -4,14 +4,14 @@
 import { bootScene, addPhoto, removePhoto, getScreenPhotos, highlightPhoto, pulsePhoto, pickPhotoAtClient } from "./main.js";
 import { HandLandmarker, FilesetResolver } from "./vendor/mediapipe/vision_bundle.mjs";
 import { gesture, photos, bus, setGrabbedPhoto, clearGrabbedPhoto, setSceneMode } from "./store.js";
-import { recognize, applyTakeover, updateTrainer, initTrainer, showTrainer, hideTrainer, isTrainerOpen, resetRecognition, setPreviewMode, togglePreviewMode, config as learnConfig } from "./gesture-learn.js";
 import {
   togglePlay, nextTrack, prevTrack, selectTrack, loadLocalAudioFile,
-  setVolume, setSfxEnabled, getAudioState, getAudioEnergy, unlockAudio,
+  setVolume, setSfxEnabled, getAudioState, getAudioEnergy, getAudioBeatInfo, unlockAudio,
 } from "./audio.js";
 import {
   initAirWrite, setGestureWriteEnabled, setMouseWriteEnabled,
-  setWriteColor, setWriteWidth, undoStroke, clearStrokes, exportDrawingPNG, getWriteState,
+  setWriteColor, setWriteWidth, cycleWriteColor, cycleWriteWidth,
+  undoStroke, clearStrokes, exportDrawingPNG, getWriteState,
 } from "./air-write.js";
 import {
   setWishText, setWishPalette, clearWishText, getWishTextState,
@@ -176,8 +176,8 @@ const pointSince = [0, 0];
 let viewerState = { open: false, id: null, anim: null, capAnim: null, closeAnim: null };
 let viewerAutoCloseTimer = null;
 
-// 双手合十 2.0 秒祈愿过渡 + 中央祝福语状态
-const PRAYER_HOLD_MS = 240;           // 连续稳定双手合十 240ms 触发
+// 单手竖大拇指 👍 2.0 秒祈愿过渡 + 中央祝福语状态
+const PRAYER_HOLD_MS = 280;           // 连续稳定竖大拇指 280ms 触发，防瞬间抬手误触
 const PRAYER_TRANSITION_MS = 2000;    // 精准 2.0 秒过渡动画
 const PRAYER_SHOW_MS = 4200;          // 祝福语展示时长
 const PRAYER_COOLDOWN_MS = 2500;      // 整段祈愿结束后冷却 2500ms
@@ -189,24 +189,73 @@ let wishHideTimer = null;
 let wishAnimating = false;
 let lastWishIndex = -1;
 
-// 双手张开飞旋转场（圣诞树 <-> 专属手势写字画布）
-const BOTH_OPEN_HOLD_MS = 400;        // 双手张开保持 400ms 触发
-const BOTH_OPEN_COOLDOWN_MS = 2600;   // 触发后冷却 2600ms
+// 反剪刀手飞旋转场（树态任意手进画布；画布态仅左手退回圣诞树，与右手二指写字零冲突）
+const PEACE_HOLD_MS = 320;            // 反剪刀手保持 320ms 触发切场景
+const PEACE_COOLDOWN_MS = 2200;       // 触发后冷却 2200ms
 const TRANSITION_TO_CANVAS_MS = 1850; // 飞旋进入画布时长
 const TRANSITION_TO_TREE_MS = 1150;   // 减速返回圣诞树时长
 const TRANSITION_MAX_SPIN = 15.0;     // 最高附加自旋角速度 (~15 rad/s)
-let bothOpenHoldStart = 0;
-let bothOpenCooldownUntil = 0;
+let peaceHoldStart = 0;
+let peaceCooldownUntil = 0;
 let sceneTransRaf = null;
 
-// 手势平滑 / 手掌旋转追踪
+// 手势平滑与低延迟追踪状态
 let smoothOpenness = 0;
 let smoothScale = 1;
-let lastPalmAngle = null;
-let lastPalmAngleTime = 0;
-let smoothSpin = 0;
 let currentLandmarks = [];  // 当前帧手部关键点
+let currentRealSides = [];  // 当前帧各手真实左右手标识：'Right' | 'Left'
 let leadHandIdx = 0;        // 主导手索引
+let previewMode = false;    // 净屏观赏模式（原 gesture-learn.js 移除后内聚到 app.js）
+
+// 专属画布右手「捏合落墨 / 松开移动」状态机（Apple Vision Pro 式捏合控笔 + 起笔坐标锚定防抖）
+const CANVAS_PINCH_ENTER = 0.43;          // 拇指尖与食指尖归一化距离 < 0.43 进入捏合落墨（同时兼容指腹轻捏与指尖紧捏）
+const CANVAS_PINCH_EXIT = 0.57;           // > 0.57 松开抬笔（宽迟滞带防止书写抖动断笔）
+const CANVAS_PINCH_RELEASE_MS = 105;      // 松开确认防抖 105ms（吸收单帧遮挡/抖动）
+const CANVAS_PINCH_ANCHOR_MS = 65;        // 起笔瞬间坐标锚定窗口：抑制拇指凑向食指带来的 5~10px 起笔小钩
+let canvasRightDrawActive = false;
+let canvasRightLastDrawAt = 0;
+let canvasRightDrawEnterAt = 0;
+let canvasRightAnchorX = null;
+let canvasRightAnchorY = null;
+let canvasRightSmoothX = null;
+let canvasRightSmoothY = null;
+
+// 专属画布「双手食指交叉（✕）撤销上一步」状态机（放宽遮挡容差 + 160ms 掉帧宽容 + 防连撤锁）
+const CROSS_UNDO_HOLD_MS = 120;
+const CROSS_UNDO_GRACE_MS = 160;          // 交叉瞬间遮挡掉帧宽容窗口（不立刻把蓄力清零）
+const CROSS_UNDO_COOLDOWN_MS = 720;
+const CROSS_UNDO_SWIPE_GUARD_MS = 520;    // 交叉撤销后短暂屏蔽左手四向滑动，避免松手撤回误切颜色/二次撤销
+let crossUndoHoldStart = 0;
+let crossUndoLastSeenAt = 0;
+let crossUndoCooldownUntil = 0;
+let crossUndoSwipeGuardUntil = 0;
+let crossUndoWaitRelease = false;
+
+// 专属画布左手四向滑动状态机（一划一切换：左右滑切颜色，向上滑切笔触大小，向下滑撤销上一笔）
+const LEFT_SWIPE_MIN_DX = 0.044;          // 镜像后水平位移阈值（极灵敏，轻划即触发）
+const LEFT_SWIPE_MIN_DY = 0.042;          // 向上位移阈值（y 减小）
+const LEFT_SWIPE_DOWN_MIN_DY = 0.068;     // 向下撤销位移阈值（比上滑略严格，防自然放手误撤销）
+const LEFT_SWIPE_MIN_VEL = 0.24;          // 归一化速度阈值（屏幕宽/秒）
+const LEFT_SWIPE_DOWN_MIN_VEL = 0.34;     // 向下撤销速度阈值（需要有意识一挥，防缓慢垂手误触发）
+const LEFT_SWIPE_COOLDOWN_MS = 340;       // 单次切换冷却，防止一划连跳
+const LEFT_SWIPE_UNDO_COOLDOWN_MS = 680;  // 下滑撤销专属冷却，避免回手连撤两笔
+const LEFT_SWIPE_WINDOW_MS = 320;         // 滑动判定时间窗
+let leftAnchorX = null;
+let leftAnchorY = null;
+let leftAnchorT = 0;
+let leftCooldownUntil = 0;
+let leftSwipeResetNeeded = false;
+let leftPrevX = null;
+let leftPrevY = null;
+let leftPrevT = 0;
+let leftFeedbackTimer = null;
+
+// 树态双手手势短暂掉帧容忍（防止 MediaPipe 1~2 帧漏检导致巡游中断）
+let lastBothOpenAt = 0;
+const BOTH_OPEN_GRACE_MS = 180;
+let lastTwoHandGrabAt = 0;
+const TWO_HAND_GRAB_RELEASE_MS = 240;
+
 // 圣诞树上方不绘制任何挡树的追踪骨架/圆点/拖尾（默认关闭，且树界面严禁绘制）
 let trackingVisible = false;
 syncMobileIntroCopy();
@@ -228,19 +277,44 @@ function resetGestureState() {
   pointStates[0] = pointStates[1] = false;
   pinchSince[0] = pinchSince[1] = 0;
   pointSince[0] = pointSince[1] = 0;
-  bothOpenHoldStart = 0;
-  bothOpenCooldownUntil = 0;
+  peaceHoldStart = 0;
+  peaceCooldownUntil = 0;
   prayerHoldStart = 0;
   prayerCooldownUntil = 0;
+  crossUndoHoldStart = 0;
+  crossUndoLastSeenAt = 0;
+  crossUndoCooldownUntil = 0;
+  crossUndoSwipeGuardUntil = 0;
+  crossUndoWaitRelease = false;
   gesture.bothOpen = false;
   gesture.bothOpenProgress = 0;
+  gesture.twoHandGrab = false;
+  gesture.peaceActive = false;
+  gesture.peaceProgress = 0;
   gesture.prayerActive = false;
-  lastPalmAngle = null;
-  lastPalmAngleTime = 0;
-  smoothSpin = 0;
+  gesture.canvasUndoActive = false;
+  gesture.canvasUndoProgress = 0;
+  gesture.spin = 0;
+  // 释放状态机与容忍计时
+  lastBothOpenAt = 0;
+  lastTwoHandGrabAt = 0;
+  resetCanvasRightState();
+  resetCanvasLeftState();
   smoothOpenness = 0;
-  resetRecognition();           // 清 ML 侧预测/保持
   showToast("识别状态已重置 · 请重新摆手势", 1500);
+}
+
+function setPreviewMode(on) {
+  previewMode = !!on;
+  root.classList.toggle("is-cinema", previewMode);
+  if (els.cinemaBtn) {
+    els.cinemaBtn.classList.toggle("is-active", previewMode);
+    els.cinemaBtn.setAttribute("aria-pressed", String(previewMode));
+  }
+  return previewMode;
+}
+function togglePreviewMode() {
+  return setPreviewMode(!previewMode);
 }
 
 /* --------------------- 手势调试面板（按 D 键显示/隐藏） --------------------- */
@@ -283,21 +357,8 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-// 训练面板的「重置识别」按钮 → 清规则层迟滞状态（ML 侧已由面板清）
-bus.on("ui:reset-gesture", () => {
-  pinchStates[0] = pinchStates[1] = false;
-  pointStates[0] = pointStates[1] = false;
-  pinchSince[0] = pinchSince[1] = 0;
-  pointSince[0] = pointSince[1] = 0;
-  bothOpenHoldStart = 0;
-  prayerHoldStart = 0;
-  gesture.bothOpen = false;
-  gesture.bothOpenProgress = 0;
-  gesture.prayerActive = false;
-  lastPalmAngle = null;
-  lastPalmAngleTime = 0;
-  smoothSpin = 0;
-});
+// 保留 bus 事件兼容
+bus.on("ui:reset-gesture", resetGestureState);
 function renderDebug(text) {
   if (!debugOn) return;
   ensureDebugPanel().textContent = text;
@@ -420,9 +481,9 @@ async function loadHandModel() {
     baseOptions: { modelAssetPath: "./hand_landmarker.task", delegate },
     numHands: 2,
     runningMode: "VIDEO",
-    minHandDetectionConfidence: 0.55,
-    minHandPresenceConfidence: 0.55,
-    minTrackingConfidence: 0.5,
+    minHandDetectionConfidence: 0.45,
+    minHandPresenceConfidence: 0.45,
+    minTrackingConfidence: 0.42,
   });
   try {
     // 本地 WASM 目录；自动探测 SIMD 支持并加载对应文件
@@ -531,90 +592,586 @@ function classifyHand(lm, handIdx) {
   else if (wasPoint && tHand - pointSince[handIdx] > HYST_HOLD_MS) point = false;
   pointStates[handIdx] = point;
 
+  // 仅保留必要的手部特征，去掉已废弃的旋掌角计算以降低开销
   const cx = (lm[0].x + lm[5].x + lm[9].x + lm[13].x + lm[17].x) / 5;
   const cy = (lm[0].y + lm[5].y + lm[9].y + lm[13].y + lm[17].y) / 5;
 
-  // 手掌朝向角：融合「掌宽横轴(5→17)」与「掌长主轴(0→9)」，
-  // 单用横轴在手腕翻转时角度变化不连续，融合后两个方向都稳定对称。
-  const ax = lm[17].x - lm[5].x, ay = lm[17].y - lm[5].y;      // 横轴
-  const bx = lm[9].x - lm[0].x, by = lm[9].y - lm[0].y;        // 主轴
-  // 主轴绕横轴的关系：取主轴相对横轴旋转 90° 的朝向，取二者均值
-  const angleH = Math.atan2(ay, ax);
-  const angleL = Math.atan2(by, bx) - Math.PI / 2;
-  // 处理角度环绕后求均值
-  let diff = angleL - angleH;
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  while (diff < -Math.PI) diff += Math.PI * 2;
-  const palmAngle = angleH + diff * 0.5;
+  // —— 反剪刀手（食指+中指明显伸直且张开成 V，无名指+小指弯曲） ——
+  const midBend = angleAt(lm[9], lm[10], lm[12]);
+  const vTipSpread = dist2(lm[8], lm[12]) / scale;
+  const ringPinkyCurled = exts[2] < 0.42 && exts[3] < 0.42;
+  const peace =
+    exts[0] > 0.64 &&
+    exts[1] > 0.64 &&
+    indexBend > 140 &&
+    midBend > 140 &&
+    ringPinkyCurled &&
+    vTipSpread > 0.22 &&
+    !pinch;
+
+  // —— 单手竖大拇指 👍（许愿手势）：大拇指向上伸直为全手最高点，其余四指收拢弯曲 ——
+  // 几何约束（全用 palm scale 归一化，同时兼容“标准横握拳 👍”与“正向竖掌 👍”）：
+  // 1) 拇指 IP(3) 关节伸直，且方向偏竖直向上（抗 35°~45° 自然侧倾）
+  // 2) 拇指尖(4) 显著高于食指根(5)/食指中关节(6)/四指尖与手腕(0)，即拇指明显突出于拳顶
+  // 3) 其余四指均处于弯曲收拢态（排除五指张开、指向、反剪刀手）
+  const thumbStraight = angleAt(lm[2], lm[3], lm[4]);
+  const thumbUpDy = lm[2].y - lm[4].y; // y 向上减小，竖大拇指时 > 0
+  const thumbUpDx = Math.abs(lm[4].x - lm[2].x);
+  const highestOtherY = Math.min(lm[5].y, lm[6].y, lm[8].y, lm[12].y, lm[16].y, lm[20].y);
+  const thumbAboveFist = (highestOtherY - lm[4].y) / scale;
+  const thumbTipAboveWrist = (wrist.y - lm[4].y) / scale;
+  const thumbLen = dist2(lm[4], lm[2]) / scale;
+  const thumbAwayFromIndex = dist2(lm[4], lm[6]) / scale;
+  const fourCurled =
+    exts[0] < 0.46 &&
+    exts[1] < 0.44 &&
+    exts[2] < 0.44 &&
+    exts[3] < 0.46 &&
+    openness < 0.36;
+  const thumbsUp =
+    fourCurled &&
+    !point &&
+    !peace &&
+    thumbStraight > 135 &&
+    thumbLen > 0.42 &&
+    thumbAwayFromIndex > 0.28 &&
+    lm[4].y < lm[3].y &&
+    thumbUpDy / scale > 0.34 &&
+    thumbUpDy > thumbUpDx * 0.85 &&
+    thumbAboveFist > 0.08 &&
+    thumbTipAboveWrist > 0.45;
+
+  // —— 抓取姿态（用于双手持续抓取放大照片）：五指收拢握抓或捏合，但排除竖大拇指 ——
+  const grab = !thumbsUp && (pinch || openness < 0.44);
 
   return {
-    openness, pinch, point, indexBend, indexReach, palmAngle, exts, thumbOpen, pinchRatio,
+    openness, pinch, point, peace, thumbsUp, grab, indexBend, midBend, indexReach, exts, thumbOpen, pinchRatio, vTipSpread,
     palm: { x: cx, y: cy },
     pinchPoint: { x: (lm[4].x + lm[8].x) / 2, y: (lm[4].y + lm[8].y) / 2 },
     index: { x: lm[8].x, y: lm[8].y },
+    midTip: { x: lm[12].x, y: lm[12].y },
     pip8: lm[6], mcp8: lm[5], dip8: lm[7], thumbTip: lm[4],
   };
 }
 
-/** 高精度「双手合十」几何判定（需 list.length === 2） */
-function isPrayerHands(lm0, lm1) {
-  if (!lm0 || !lm1 || lm0.length < 21 || lm1.length < 21) return false;
-  const wristDist = dist2(lm0[0], lm1[0]);
-  const midMcpDist = dist2(lm0[9], lm1[9]);
-  const midTipDist = dist2(lm0[12], lm1[12]);
-  if (wristDist >= 0.18 || midMcpDist >= 0.16 || midTipDist >= 0.18) return false;
-
-  // 双手指尖均高于手腕（屏幕坐标 y 向上减小）
-  const up0 = lm0[12].y < lm0[0].y - 0.06 && lm0[8].y < lm0[0].y - 0.05;
-  const up1 = lm1[12].y < lm1[0].y - 0.06 && lm1[8].y < lm1[0].y - 0.05;
-  if (!up0 || !up1) return false;
-
-  // 非攥拳：中指尖到手腕距离 > 0.10
-  if (dist2(lm0[12], lm0[0]) <= 0.10 || dist2(lm1[12], lm1[0]) <= 0.10) return false;
-  return true;
+/** 2D 线段相交/最近距离工具（用于判定双手食指是否交叉成 ✕） */
+function segDist2D(a, b, c, d) {
+  const cross = (p, q, r) => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+  const onSeg = (p, q, r) =>
+    Math.min(p.x, r.x) - 1e-6 <= q.x && q.x <= Math.max(p.x, r.x) + 1e-6 &&
+    Math.min(p.y, r.y) - 1e-6 <= q.y && q.y <= Math.max(p.y, r.y) + 1e-6;
+  const d1 = cross(a, b, c), d2 = cross(a, b, d);
+  const d3 = cross(c, d, a), d4 = cross(c, d, b);
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) {
+    return 0;
+  }
+  if (Math.abs(d1) < 1e-6 && onSeg(a, c, b)) return 0;
+  if (Math.abs(d2) < 1e-6 && onSeg(a, d, b)) return 0;
+  if (Math.abs(d3) < 1e-6 && onSeg(c, a, d)) return 0;
+  if (Math.abs(d4) < 1e-6 && onSeg(c, b, d)) return 0;
+  const ptSeg = (p, u, v) => {
+    const vx = v.x - u.x, vy = v.y - u.y;
+    const len2 = vx * vx + vy * vy || 1e-9;
+    const t = clamp(((p.x - u.x) * vx + (p.y - u.y) * vy) / len2, 0, 1);
+    return Math.hypot(p.x - (u.x + vx * t), p.y - (u.y + vy * t));
+  };
+  return Math.min(ptSeg(a, c, d), ptSeg(b, c, d), ptSeg(c, a, b), ptSeg(d, a, b));
 }
 
-/** 「双手张开」几何判定（需 list.length === 2，用于飞旋切换圣诞树 <-> 写字画布） */
+/**
+ * 专属画布「双手食指交叉（✕）」撤销手势几何判定（需 list.length === 2）：
+ * 针对真实摄像头「前指遮挡后指」大幅放宽容错：
+ * - 两手食指只需自然伸出即可（不再卡死中/无名/小指必须紧握成拳，仅排除双手完全五指摊开）
+ * - 允许指节任意一处相交（使用 MCP lm[5] → TIP lm[8] 延长 15% 的指尖段），相交距离放宽至 0.42 * scale
+ * - 两食指夹角放宽到 18° ~ 162°（包含正十字 90° 与自然斜叉 30°~60°）
+ * - 任一指尖靠近另一食指中段（< 0.50 * scale）也视为有效交叉，解决 2D 透视下指尖微遮挡
+ */
+function isCrossedIndexUndo(list, hs) {
+  if (list.length !== 2 || hs.length !== 2) return false;
+  const lm0 = list[0], lm1 = list[1];
+  const h0 = hs[0], h1 = hs[1];
+  const scale = Math.max((dist2(lm0[0], lm0[9]) + dist2(lm1[0], lm1[9])) * 0.5, 0.025);
+
+  // 排除两手都完全张开五指叠掌（但允许交叉时其余手指自然半弯/松弛）
+  if (h0.openness > 0.72 && h1.openness > 0.72) return false;
+
+  // 食指伸展判定（防遮挡折损：只要角度法或距离法达标，且中指未与食指同样高举）
+  const indexReady = (lm, h) => {
+    const idxLen = dist2(lm[5], lm[8]) / scale;
+    const indexExtended = (h.exts[0] > 0.40 && h.indexBend > 108) || idxLen > 0.44;
+    // 允许交叉瞬间其余三指略微松开，只排除整只手像打招呼一样全部摊直
+    const othersNotAllFlat = (h.exts[1] + h.exts[2] + h.exts[3]) / 3 < 0.66;
+    return indexExtended && othersNotAllFlat;
+  };
+  if (!indexReady(lm0, h0) || !indexReady(lm1, h1)) return false;
+
+  // 把食指段略向指尖外延 15%，补偿遮挡时指尖略微内缩
+  const a = lm0[5];
+  const b = { x: lm0[8].x + (lm0[8].x - lm0[5].x) * 0.15, y: lm0[8].y + (lm0[8].y - lm0[5].y) * 0.15 };
+  const c = lm1[5];
+  const d = { x: lm1[8].x + (lm1[8].x - lm1[5].x) * 0.15, y: lm1[8].y + (lm1[8].y - lm1[5].y) * 0.15 };
+  const v0x = lm0[8].x - a.x, v0y = lm0[8].y - a.y;
+  const v1x = lm1[8].x - c.x, v1y = lm1[8].y - c.y;
+  const len0 = Math.hypot(v0x, v0y);
+  const len1 = Math.hypot(v1x, v1y);
+  if (len0 < scale * 0.30 || len1 < scale * 0.30) return false;
+
+  // 两根食指夹角在 18° ~ 162° 之间（排除平行并排举两根食指）
+  const cosAng = Math.abs((v0x * v1x + v0y * v1y) / (len0 * len1));
+  if (cosAng > Math.cos(18 * Math.PI / 180)) return false;
+
+  // 线段直接相交（d=0）或 2D 透视略错开（<= 0.42 * scale）
+  const segD = segDist2D(a, b, c, d);
+  if (segD > scale * 0.42) return false;
+
+  // 避免仅手背/指根凑近而指尖背向张开：食指中段（PIP~TIP）间距合理
+  const mid0 = { x: (lm0[6].x + lm0[8].x) * 0.5, y: (lm0[6].y + lm0[8].y) * 0.5 };
+  const mid1 = { x: (lm1[6].x + lm1[8].x) * 0.5, y: (lm1[6].y + lm1[8].y) * 0.5 };
+  return dist2(mid0, mid1) < scale * 1.18;
+}
+
+/** 单手竖大拇指 👍 许愿手势判定（树态：至少一只手稳定竖大拇指，且未处于双手张开） */
+function isThumbsUpWish(hs) {
+  if (!hs || !hs.length) return false;
+  // 若另一只手完全五指张开（准备做双手张开），不误触单手许愿
+  if (hs.length === 2 && hs.some(h => h.openness > 0.65)) return false;
+  return hs.some(h => h.thumbsUp);
+}
+
+/** 「双手张开」几何判定（树态：圣诞树打开旋转 + 照片依次环绕划过） */
 function isBothHandsOpen(list, hs, prayerNow) {
   if (prayerNow || list.length !== 2 || hs.length !== 2) return false;
   const h0 = hs[0], h1 = hs[1];
-  const open0 = h0.openness > 0.56 && !h0.pinch && !h0.point;
-  const open1 = h1.openness > 0.56 && !h1.pinch && !h1.point;
+  const open0 = h0.openness > 0.52 && !h0.peace;
+  const open1 = h1.openness > 0.52 && !h1.peace;
   if (!open0 || !open1) return false;
-  // 两掌心（landmark 9）间距 > 0.20
+  // 两掌心（landmark 9）间距 > 0.16
   const palmDist = dist2(list[0][9], list[1][9]);
-  return palmDist > 0.20;
+  return palmDist > 0.16;
+}
+
+/** 「双手持续抓取」几何判定（树态：双手握抓或双捏合，持续拉近放大当前划过的照片） */
+function isTwoHandsGrabbing(list, hs, prayerNow, bothOpenNow) {
+  if (prayerNow || bothOpenNow || list.length !== 2 || hs.length !== 2) return false;
+  const h0 = hs[0], h1 = hs[1];
+  if (h0.peace || h1.peace) return false;
+  return h0.grab && h1.grab;
+}
+
+function resetCanvasRightState() {
+  canvasRightDrawActive = false;
+  canvasRightLastDrawAt = 0;
+  canvasRightDrawEnterAt = 0;
+  canvasRightAnchorX = null;
+  canvasRightAnchorY = null;
+  canvasRightSmoothX = null;
+  canvasRightSmoothY = null;
+  gesture.canvasRightPresent = false;
+  gesture.canvasRightMode = "none";
+}
+
+function resetCanvasLeftState() {
+  leftAnchorX = null;
+  leftAnchorY = null;
+  leftAnchorT = 0;
+  leftSwipeResetNeeded = false;
+  leftPrevX = null;
+  leftPrevY = null;
+  leftPrevT = 0;
+  gesture.canvasLeftPresent = false;
+}
+
+/**
+ * 识别第 i 只手的「真实左右手」：
+ * - MediaPipe HandLandmarker 在未水平翻转的前置摄像头原始帧中，对用户真实右手返回 "Right" 或 "Left"
+ *   取决于 MediaPipe 内部镜像假设（Tasks Vision HandLandmarker 内部假设输入是镜像自拍视图，
+ *   因此原始未镜像的前置视频中：用户举真实右手，画面在左侧 → MediaPipe 标为 "Right" 或 "Left"？
+ *   注意！这是用户实测报错「摄像头是镜像的，所以我伸左手才能感应到」的根本原因！）。
+ * - 第一性原理验证：
+ *   MediaPipe HandLandmarker 文档明确说明：handedness assumes mirrored input (selfie camera)!
+ *   当把未翻转的原始 <video> 直接送入 detectForVideo 时，前置摄像头原生帧其实是未翻转的：
+ *   用户举真实右手 → 在未翻转视频中位于画面左侧(x < 0.5)，手掌朝镜头时拇指在右侧 → MediaPipe 按“镜像自拍假设”会把它识别为 "Right"！
+ *   之前代码把 cat === "left" 映射成 "Right"、cat === "right" 映射成 "Left"，正好反了！所以用户伸左手（MediaPipe 判 "Left"）才被映射成 "Right" 才能感应到！
+ * - 修正：
+ *   1) 直接以 MediaPipe 对原始未翻转前置视频的真实物理映射为准：
+ *      cat === "right" → 用户真实右手 ("Right")
+ *      cat === "left"  → 用户真实左手 ("Left")
+ *   2) 同时双保险校验：当两只手同时在画面中时，按镜像后屏幕坐标 mx = 1 - palmX，
+ *      若两手都识别出相同类别或缺失，右侧(mx 更大)判为真实右手，左侧(mx 更小)判为真实左手。
+ */
+function resolveRealHandSides(results, list) {
+  const rawHanded = results.handednesses || results.handedness || [];
+  const sides = list.map((lm, i) => {
+    const entry = Array.isArray(rawHanded[i]) ? rawHanded[i][0] : rawHanded[i];
+    const cat = String(entry?.categoryName || entry?.displayName || "").toLowerCase();
+    // MediaPipe HandLandmarker 假定输入已镜像；原始未翻转前置视频直接满足：
+    // 真实右手 → categoryName === "Right"；真实左手 → categoryName === "Left"
+    if (cat === "right") return "Right";
+    if (cat === "left") return "Left";
+    return "";
+  });
+
+  // 双手同侧冲突或缺失时，用镜像屏位置（mx = 1 - palmX，用户所见右侧为右手）纠偏
+  const palmMx = list.map(lm => 1 - (lm[0].x + lm[5].x + lm[9].x + lm[13].x + lm[17].x) / 5);
+  if (list.length === 2) {
+    if (!sides[0] || !sides[1] || sides[0] === sides[1]) {
+      const rightIdx = palmMx[0] >= palmMx[1] ? 0 : 1;
+      sides[rightIdx] = "Right";
+      sides[1 - rightIdx] = "Left";
+    }
+  } else if (list.length === 1 && !sides[0]) {
+    // 单手缺失 handedness 时：按镜像屏水平位置判定（右侧为真实右手，左侧为真实左手）
+    sides[0] = palmMx[0] >= 0.45 ? "Right" : "Left";
+  }
+  return sides;
+}
+
+/**
+ * 专属画布左手四向滑动状态机：
+ * 一划一切换（极低延迟、高灵敏度）：
+ * - 向左滑：切上一个星光笔色
+ * - 向右滑：切下一个星光笔色
+ * - 向上滑：循环切换笔触大小（细 → 中 → 粗）
+ * - 向下滑：快速撤销上一笔（与双手食指交叉 ✕ 共用撤销防连撤冷却）
+ */
+function updateCanvasLeftHandSwipe(list, hs, realSides, blocked, tNow) {
+  if (gesture.sceneMode !== "canvas" || blocked || !list.length) {
+    resetCanvasLeftState();
+    return -1;
+  }
+
+  let leftIdx = -1;
+  let bestMx = Infinity;
+  for (let i = 0; i < list.length; i++) {
+    if (realSides[i] !== "Left") continue;
+    const mxPalm = 1 - hs[i].palm.x;
+    if (mxPalm < bestMx) {
+      bestMx = mxPalm;
+      leftIdx = i;
+    }
+  }
+
+  if (leftIdx < 0) {
+    resetCanvasLeftState();
+    return -1;
+  }
+
+  gesture.canvasLeftPresent = true;
+  const h = hs[leftIdx];
+  // 1) 左手正比反剪刀手准备退出画布时，不触发滑动
+  // 2) 左手伸出食指并靠向右手（准备双手交叉 ✕ 撤销）或刚完成交叉撤销处于保护窗内时，不触发滑动
+  const leftIndexLike =
+    h.exts[0] > 0.44 && h.indexBend > 110 &&
+    (h.exts[1] + h.exts[2] + h.exts[3]) / 3 < 0.62;
+  const approachingCross =
+    leftIndexLike &&
+    list.length === 2 &&
+    dist2(list[0][8], list[1][8]) < 0.30;
+  if (h.peace || approachingCross || tNow < crossUndoSwipeGuardUntil) {
+    leftAnchorX = null;
+    leftAnchorY = null;
+    leftAnchorT = 0;
+    leftPrevX = null;
+    leftPrevY = null;
+    leftPrevT = 0;
+    return leftIdx;
+  }
+  // 追踪左手掌心与食指根中点（比单指尖更稳，且摆动手掌/手指都能灵敏触发）
+  const lm = list[leftIdx];
+  const curX = 1 - (lm[9].x * 0.6 + lm[8].x * 0.4);
+  const curY = lm[9].y * 0.6 + lm[8].y * 0.4;
+
+  if (leftPrevX === null || leftPrevY === null) {
+    leftPrevX = curX;
+    leftPrevY = curY;
+    leftPrevT = tNow;
+    leftAnchorX = curX;
+    leftAnchorY = curY;
+    leftAnchorT = tNow;
+    return leftIdx;
+  }
+
+  const dtStep = Math.max((tNow - leftPrevT) / 1000, 0.008);
+  const vx = (curX - leftPrevX) / dtStep;
+  const vy = (curY - leftPrevY) / dtStep;
+  const instSpeed = Math.hypot(vx, vy);
+  leftPrevX = curX;
+  leftPrevY = curY;
+  leftPrevT = tNow;
+
+  // 刚触发完一次滑动：等待冷却结束且手部略微放慢/回停，保证真正「一划一切换」不连跳
+  if (leftSwipeResetNeeded) {
+    if (tNow >= leftCooldownUntil && instSpeed < 0.28) {
+      leftSwipeResetNeeded = false;
+      leftAnchorX = curX;
+      leftAnchorY = curY;
+      leftAnchorT = tNow;
+    }
+    return leftIdx;
+  }
+
+  if (tNow < leftCooldownUntil) {
+    leftAnchorX = curX;
+    leftAnchorY = curY;
+    leftAnchorT = tNow;
+    return leftIdx;
+  }
+
+  // 时间窗滑过或手部几乎静止时更新锚点，保证随时起手一划立刻触发
+  if (leftAnchorX === null || instSpeed < 0.08) {
+    leftAnchorX = curX;
+    leftAnchorY = curY;
+    leftAnchorT = tNow;
+    return leftIdx;
+  }
+  if ((tNow - leftAnchorT) > LEFT_SWIPE_WINDOW_MS) {
+    // 滑动窗口温和前移，保留当前起手势头而不直接吞掉快划位移
+    leftAnchorX = lerp(leftAnchorX, curX, 0.5);
+    leftAnchorY = lerp(leftAnchorY, curY, 0.5);
+    leftAnchorT = tNow - LEFT_SWIPE_WINDOW_MS * 0.45;
+  }
+
+  const dx = curX - leftAnchorX;
+  const dy = curY - leftAnchorY; // 向上滑时 dy < 0
+  const absDx = Math.abs(dx);
+  const absDy = Math.abs(dy);
+  const dtWin = Math.max((tNow - leftAnchorT) / 1000, 0.016);
+  const avgVx = dx / dtWin;
+  const avgVy = dy / dtWin;
+
+  // 1) 向上滑动 → 切换笔触大小（一划一切换）
+  if (dy <= -LEFT_SWIPE_MIN_DY && absDy > absDx * 1.15 && Math.abs(avgVy) >= LEFT_SWIPE_MIN_VEL) {
+    const nextW = cycleWriteWidth(1);
+    leftCooldownUntil = tNow + LEFT_SWIPE_COOLDOWN_MS;
+    leftSwipeResetNeeded = true;
+    gesture.canvasLeftSwipeDir = "up";
+    gesture.canvasLeftSwipeAt = tNow;
+    bus.emit("sfx:play", { type: "size-pick" });
+    showToast(`左手上滑 · 笔触已切为「${nextW.name}」✦`, 1200);
+    clearTimeout(leftFeedbackTimer);
+    leftFeedbackTimer = setTimeout(() => { gesture.canvasLeftSwipeDir = ""; }, 750);
+    return leftIdx;
+  }
+
+  // 2) 向下快滑 → 撤销上一笔（与双手食指交叉 ✕ 共享撤销冷却，防回手连撤；要求张手/半张手且非正在垂出画幅）
+  //    安全锁：若右手正在捏合落墨写字，不响应左手下滑撤销（防左手顺手放下误撤当前正在写的笔画）
+  if (
+    dy >= LEFT_SWIPE_DOWN_MIN_DY &&
+    absDy > absDx * 1.35 &&
+    avgVy >= LEFT_SWIPE_DOWN_MIN_VEL &&
+    curY < 0.88 &&
+    h.openness > 0.30 &&
+    !canvasRightDrawActive &&
+    tNow >= crossUndoCooldownUntil
+  ) {
+    leftCooldownUntil = tNow + LEFT_SWIPE_UNDO_COOLDOWN_MS;
+    crossUndoCooldownUntil = tNow + CROSS_UNDO_COOLDOWN_MS;
+    leftSwipeResetNeeded = true;
+    gesture.canvasLeftSwipeDir = "down";
+    gesture.canvasLeftSwipeAt = tNow;
+    gesture.canvasUndoAt = tNow;
+    if (undoStroke()) {
+      bus.emit("sfx:play", { type: "photo-release" });
+      showToast("左手下滑 · 已撤销上一笔 ↺", 1250);
+    } else {
+      showToast("画布还没有可撤销的笔画", 1050);
+    }
+    clearTimeout(leftFeedbackTimer);
+    leftFeedbackTimer = setTimeout(() => { gesture.canvasLeftSwipeDir = ""; }, 780);
+    return leftIdx;
+  }
+
+  // 3) 左右滑动 → 切换星光笔色（一划一切换）
+  if (absDx >= LEFT_SWIPE_MIN_DX && absDx > absDy * 1.15 && Math.abs(avgVx) >= LEFT_SWIPE_MIN_VEL) {
+    const step = dx > 0 ? 1 : -1;
+    const nextC = cycleWriteColor(step);
+    leftCooldownUntil = tNow + LEFT_SWIPE_COOLDOWN_MS;
+    leftSwipeResetNeeded = true;
+    gesture.canvasLeftSwipeDir = dx > 0 ? "right" : "left";
+    gesture.canvasLeftSwipeAt = tNow;
+    bus.emit("sfx:play", { type: "color-pick" });
+    showToast(`左手${dx > 0 ? "右" : "左"}滑 · 笔色已切为「${nextC.name}」✦`, 1200);
+    clearTimeout(leftFeedbackTimer);
+    leftFeedbackTimer = setTimeout(() => { gesture.canvasLeftSwipeDir = ""; }, 750);
+    return leftIdx;
+  }
+
+  return leftIdx;
+}
+
+/**
+ * 更新专属画布右手状态机（仅消费真实右手，彻底忽略真实左手）：
+ * Apple Vision Pro 式「捏合落墨 / 松开移动」：
+ * - 拇指+食指捏合（pinchRatio < 0.43，退出 > 0.57，且非握紧全拳）→ 'draw'（落墨写字）
+ * - 松开捏合（无论伸 1 指、伸 2 指还是自然张手，只要未握紧全拳）→ 'move'（零死区平滑移动光标 + 悬停选色）
+ * - 握紧全拳休息（四指全弯且非落墨态）→ 'none'（隐藏光标，避免放手休息乱飘）
+ * - 起笔坐标锚定：捏合瞬间 65ms 内向松手前瞄准点柔和过渡，消除拇指靠向食指引起的起笔偏移小钩
+ */
+function updateCanvasRightHand(list, hs, realSides, twoHandSpecial, tNow) {
+  if (gesture.sceneMode !== "canvas" || twoHandSpecial || !list.length) {
+    resetCanvasRightState();
+    return -1;
+  }
+
+  // 只查找真实右手（若有极罕见双右手误检，取更靠屏幕右侧的那只）
+  let rightIdx = -1;
+  let bestMx = -Infinity;
+  for (let i = 0; i < list.length; i++) {
+    if (realSides[i] !== "Right") continue;
+    const mxPalm = 1 - hs[i].palm.x;
+    if (mxPalm > bestMx) {
+      bestMx = mxPalm;
+      rightIdx = i;
+    }
+  }
+
+  if (rightIdx < 0) {
+    // 画面里只有真实左手 → 彻底忽略，不出光标、不落墨、不选色
+    resetCanvasRightState();
+    return -1;
+  }
+
+  const lm = list[rightIdx];
+  const h = hs[rightIdx];
+  const scale = Math.max(dist2(lm[0], lm[9]), 0.02);
+
+  // 拇指尖(4)与食指尖(8)距离，及食指第一指节(7)到拇指尖(4)的辅助捏合距离（兼容指腹侧捏）
+  const tipPinch = dist2(lm[4], lm[8]) / scale;
+  const padPinch = dist2(lm[4], lm[7]) / scale;
+  const pinchMetric = Math.min(tipPinch, padPinch * 1.12);
+
+  // 区分「自然握笔捏合」与「握紧全拳休息」：
+  // 握拳时食指 PIP 极度内折且中/无名/小指全部紧握；而真实捏合（不管是 OK 捏还是自然握笔半卷三指）
+  // 只要满足「其余三指未全部紧握成实心拳」或「拇指与食指形成明显闭合环且食指尖未缩回掌心」即允许落墨。
+  const othersAvg = (h.exts[1] + h.exts[2] + h.exts[3]) / 3;
+  const indexTipToPalm = dist2(lm[8], lm[0]) / scale;
+  const tightFist =
+    h.exts[0] < 0.28 &&
+    h.exts[1] < 0.26 &&
+    h.exts[2] < 0.26 &&
+    h.exts[3] < 0.26 &&
+    indexTipToPalm < 1.15;
+
+  // 捏合判定（宽迟滞带 + 105ms 释放防抖，彻底杜绝肌腱联动与中间死区）
+  const pinchEnter = !tightFist && pinchMetric < CANVAS_PINCH_ENTER && (othersAvg > 0.20 || indexTipToPalm > 1.24);
+  const pinchKeep = !tightFist && pinchMetric < CANVAS_PINCH_EXIT;
+
+  if (!canvasRightDrawActive) {
+    if (pinchEnter) {
+      canvasRightDrawActive = true;
+      canvasRightLastDrawAt = tNow;
+      canvasRightDrawEnterAt = tNow;
+      // 锁存落墨前一帧瞄准坐标，抑制捏合瞬间手指微收导致的起笔跳动
+      canvasRightAnchorX = canvasRightSmoothX;
+      canvasRightAnchorY = canvasRightSmoothY;
+    }
+  } else {
+    if (pinchKeep) {
+      canvasRightLastDrawAt = tNow;
+    } else if (tightFist || tNow - canvasRightLastDrawAt >= CANVAS_PINCH_RELEASE_MS) {
+      canvasRightDrawActive = false;
+      canvasRightAnchorX = null;
+      canvasRightAnchorY = null;
+    }
+  }
+
+  // 握紧全拳且未处于落墨态 → 静默隐藏光标（方便休息或随时放手）
+  if (!canvasRightDrawActive && tightFist) {
+    canvasRightSmoothX = null;
+    canvasRightSmoothY = null;
+    canvasRightAnchorX = null;
+    canvasRightAnchorY = null;
+    gesture.canvasRightPresent = true;
+    gesture.canvasRightMode = "none";
+    return rightIdx;
+  }
+
+  // 笔尖坐标：
+  // - 移动态用食指指尖 lm[8]（所指即所得）
+  // - 落墨态用食指尖 75% + 拇指尖 25% 加权点（捏合时两指贴合，比单指尖更抗遮挡抖动，且几乎零跳变）
+  const rawTrackX = canvasRightDrawActive
+    ? clamp(1 - (lm[8].x * 0.75 + lm[4].x * 0.25), 0, 1)
+    : clamp(1 - lm[8].x, 0, 1);
+  const rawTrackY = canvasRightDrawActive
+    ? clamp(lm[8].y * 0.75 + lm[4].y * 0.25, 0, 1)
+    : clamp(lm[8].y, 0, 1);
+
+  // 起笔 65ms 坐标锚定融合：只在小幅抖动（< 4% 屏宽）时贴合瞄准点；若用户一捏就快速划动，立刻放开跟手
+  let targetX = rawTrackX;
+  let targetY = rawTrackY;
+  if (canvasRightDrawActive && canvasRightAnchorX !== null && canvasRightAnchorY !== null) {
+    const dtEnter = tNow - canvasRightDrawEnterAt;
+    const anchorShift = Math.hypot(rawTrackX - canvasRightAnchorX, rawTrackY - canvasRightAnchorY);
+    if (dtEnter < CANVAS_PINCH_ANCHOR_MS && anchorShift < 0.042) {
+      const blend = clamp(dtEnter / CANVAS_PINCH_ANCHOR_MS, 0, 1);
+      targetX = lerp(canvasRightAnchorX, rawTrackX, blend * blend);
+      targetY = lerp(canvasRightAnchorY, rawTrackY, blend * blend);
+    } else {
+      canvasRightAnchorX = null;
+      canvasRightAnchorY = null;
+    }
+  }
+
+  if (canvasRightSmoothX === null || canvasRightSmoothY === null) {
+    canvasRightSmoothX = targetX;
+    canvasRightSmoothY = targetY;
+  } else {
+    // 极低延迟自适应 EMA：静止微稳（0.48），一滑动立刻跟手（最高 0.88）
+    const speed = Math.hypot(targetX - canvasRightSmoothX, targetY - canvasRightSmoothY);
+    if (speed > 0.22) {
+      canvasRightSmoothX = targetX;
+      canvasRightSmoothY = targetY;
+    } else {
+      const alpha = clamp(0.48 + speed * 6.0, 0.48, 0.88);
+      canvasRightSmoothX += (targetX - canvasRightSmoothX) * alpha;
+      canvasRightSmoothY += (targetY - canvasRightSmoothY) * alpha;
+    }
+  }
+
+  gesture.canvasRightPresent = true;
+  gesture.canvasRightX = canvasRightSmoothX;
+  gesture.canvasRightY = canvasRightSmoothY;
+  gesture.canvasRightMode = canvasRightDrawActive ? "draw" : "move";
+  return rightIdx;
 }
 
 function updateGesture(results) {
   const list = results.landmarks || [];
   currentLandmarks = list;
+  currentRealSides = list.length ? resolveRealHandSides(results, list) : [];
   gesture.handCount = list.length;
   gesture.handPresent = list.length > 0;
   const tNow = now();
 
   if (list.length === 0) {
-    smoothOpenness += (0 - smoothOpenness) * 0.2;
-    smoothScale += (1 - smoothScale) * 0.15;
-    smoothSpin += (0 - smoothSpin) * 0.2;
+    smoothOpenness += (0 - smoothOpenness) * 0.34;
+    smoothScale += (1 - smoothScale) * 0.24;
     gesture.openness = smoothOpenness;
     gesture.pinch = false;
     gesture.point = false;
     gesture.scale = smoothScale;
-    gesture.spin = smoothSpin;
-    gesture.spinActive = false;
+    gesture.spin = 0;
     gesture.bothOpen = false;
     gesture.bothOpenProgress = 0;
+    gesture.twoHandGrab = false;
+    gesture.peaceActive = false;
+    gesture.peaceProgress = 0;
     gesture.prayerActive = false;
-    bothOpenHoldStart = 0;
+    gesture.canvasUndoActive = false;
+    gesture.canvasUndoProgress = 0;
+    peaceHoldStart = 0;
     prayerHoldStart = 0;
-    lastPalmAngle = null;
+    crossUndoHoldStart = 0;
+    crossUndoLastSeenAt = 0;
+    crossUndoWaitRelease = false;
     pointStates[0] = pointStates[1] = false;
     pinchStates[0] = pinchStates[1] = false;
     pointSince[0] = pointSince[1] = 0;
     pinchSince[0] = pinchSince[1] = 0;
     gesture.pathActive = false;
     gesture.mode = "idle";
+    resetCanvasRightState();
+    resetCanvasLeftState();
     renderDebug("未检测到手\n把手伸到摄像头前试试");
     return list;
   }
@@ -622,13 +1179,67 @@ function updateGesture(results) {
   const hs = list.map((lm, i) => classifyHand(lm, i));
   for (let i = hs.length; i < 2; i++) { pinchStates[i] = false; pointStates[i] = false; }
 
-  // 双手专属手势检测：双手合十 & 双手张开
-  const prayerGeom = list.length === 2 && isPrayerHands(list[0], list[1]);
-  const bothOpenGeom = isBothHandsOpen(list, hs, prayerGeom);
+  // 双手 & 特殊手势检测：
+  // - 树态许愿：单手竖大拇指 👍（仅在圣诞树界面判定，防画布态误触发）
+  // - 树态双手：双手张开 / 双手持续抓取
+  // - 画布撤销：双手食指交叉（✕）
+  // - 场景切换：树态任意手反剪刀手进画布；画布态仅左手反剪刀手返回圣诞树（与右手二指写字零冲突）
+  const inCanvas = gesture.sceneMode === "canvas";
+  const prayerGeom = gesture.sceneMode === "tree" && isThumbsUpWish(hs);
+  const crossUndoRaw = inCanvas && isCrossedIndexUndo(list, hs);
+  if (crossUndoRaw) crossUndoLastSeenAt = tNow;
+  // 160ms 防遮挡掉帧宽容：交叉瞬间前指挡住后指造成 1~3 帧漏检时不立刻打断蓄力
+  const crossUndoGeom =
+    inCanvas &&
+    (crossUndoRaw || (crossUndoLastSeenAt > 0 && (tNow - crossUndoLastSeenAt) < CROSS_UNDO_GRACE_MS));
+  const bothOpenRaw = isBothHandsOpen(list, hs, prayerGeom);
+  if (bothOpenRaw) lastBothOpenAt = tNow;
+  const bothOpenGeom =
+    bothOpenRaw ||
+    (!prayerGeom && list.length >= 1 && hs.every(h => h.openness > 0.5 && !h.peace) && (tNow - lastBothOpenAt) < BOTH_OPEN_GRACE_MS);
+  const twoHandGrabGeom = isTwoHandsGrabbing(list, hs, prayerGeom, bothOpenGeom);
+
+  const peaceGeom = inCanvas
+    ? (!crossUndoGeom && hs.some((h, i) => currentRealSides[i] === "Left" && h.peace))
+    : (!prayerGeom && !bothOpenGeom && !twoHandGrabGeom && hs.some(h => h.peace));
+
   gesture.prayerActive = prayerGeom;
   gesture.bothOpen = bothOpenGeom;
+  gesture.twoHandGrab = twoHandGrabGeom;
+  gesture.peaceActive = peaceGeom;
+  gesture.canvasUndoActive = crossUndoGeom;
 
-  // 1) 双手合十：仅在圣诞树界面且未转场/未祈愿时检测，稳定 240ms 触发 2.0s 祈愿过渡
+  // 0) 画布双手食指交叉（✕）：保持 120ms（含 160ms 防遮挡掉帧宽容）撤销上一笔（解开交叉前不连撤）
+  if (crossUndoGeom) {
+    if (!crossUndoWaitRelease && tNow >= crossUndoCooldownUntil) {
+      if (!crossUndoHoldStart) crossUndoHoldStart = tNow;
+      const held = tNow - crossUndoHoldStart;
+      gesture.canvasUndoProgress = clamp(held / CROSS_UNDO_HOLD_MS, 0, 1);
+      if (held >= CROSS_UNDO_HOLD_MS) {
+        crossUndoHoldStart = 0;
+        gesture.canvasUndoProgress = 0;
+        crossUndoWaitRelease = true;
+        crossUndoCooldownUntil = tNow + CROSS_UNDO_COOLDOWN_MS;
+        crossUndoSwipeGuardUntil = tNow + CROSS_UNDO_SWIPE_GUARD_MS;
+        gesture.canvasUndoAt = tNow;
+        if (undoStroke()) {
+          bus.emit("sfx:play", { type: "photo-release" });
+          showToast("双手食指交叉 ✕ · 已撤销上一笔 ↺", 1300);
+        } else {
+          showToast("画布还没有可撤销的笔画", 1100);
+        }
+      }
+    } else {
+      gesture.canvasUndoProgress = 0;
+    }
+  } else {
+    crossUndoHoldStart = 0;
+    crossUndoLastSeenAt = 0;
+    crossUndoWaitRelease = false;
+    gesture.canvasUndoProgress = 0;
+  }
+
+  // 1) 单手竖大拇指 👍：仅在圣诞树界面且未转场/未祈愿时检测，稳定 280ms 触发 2.0s 祈愿过渡
   if (
     prayerGeom &&
     gesture.sceneMode === "tree" &&
@@ -644,19 +1255,19 @@ function updateGesture(results) {
     prayerHoldStart = 0;
   }
 
-  // 2) 双手张开：保持 400ms 触发飞旋切换（冷却 2600ms）
+  // 2) 反剪刀手：保持 320ms 触发圣诞树 <-> 专属手势写字画布飞旋切换
   const canSwitchScene =
     (gesture.sceneMode === "tree" || gesture.sceneMode === "canvas") &&
     gesture.wishPhase === "idle" &&
-    tNow >= bothOpenCooldownUntil;
-  if (bothOpenGeom && canSwitchScene) {
-    if (!bothOpenHoldStart) bothOpenHoldStart = tNow;
-    const held = tNow - bothOpenHoldStart;
-    gesture.bothOpenProgress = clamp(held / BOTH_OPEN_HOLD_MS, 0, 1);
-    if (held >= BOTH_OPEN_HOLD_MS) {
-      bothOpenHoldStart = 0;
-      gesture.bothOpenProgress = 0;
-      bothOpenCooldownUntil = tNow + BOTH_OPEN_COOLDOWN_MS;
+    tNow >= peaceCooldownUntil;
+  if (peaceGeom && canSwitchScene) {
+    if (!peaceHoldStart) peaceHoldStart = tNow;
+    const held = tNow - peaceHoldStart;
+    gesture.peaceProgress = clamp(held / PEACE_HOLD_MS, 0, 1);
+    if (held >= PEACE_HOLD_MS) {
+      peaceHoldStart = 0;
+      gesture.peaceProgress = 0;
+      peaceCooldownUntil = tNow + PEACE_COOLDOWN_MS;
       if (gesture.sceneMode === "tree") {
         startTransitionToCanvas();
       } else if (gesture.sceneMode === "canvas") {
@@ -664,52 +1275,31 @@ function updateGesture(results) {
       }
     }
   } else {
-    bothOpenHoldStart = 0;
-    gesture.bothOpenProgress = 0;
+    peaceHoldStart = 0;
+    gesture.peaceProgress = 0;
   }
 
-  // 平滑张合度与缩放，消除识别抖动
+  // 高响应张合度与缩放（降低延迟）
   const rawOpenness = hs.reduce((s, h) => s + h.openness, 0) / hs.length;
-  smoothOpenness += (rawOpenness - smoothOpenness) * 0.32;
+  smoothOpenness += (rawOpenness - smoothOpenness) * 0.56;
   gesture.openness = smoothOpenness;
-  const twoHandSpecial = prayerGeom || bothOpenGeom;
-  gesture.pinch = !twoHandSpecial && hs.some(h => h.pinch);
-  gesture.point = !twoHandSpecial && hs.some(h => h.point);
+  gesture.bothOpenProgress = bothOpenGeom ? 1 : 0;
 
-  // 主导手：优先正在指向的，其次捏合的
-  let pointerIdx = hs.findIndex(h => h.point);
+  // 已彻底取消旋掌转动
+  gesture.spin = 0;
+
+  const specialLock = prayerGeom || peaceGeom;
+  gesture.pinch = !specialLock && !bothOpenGeom && hs.some(h => h.pinch);
+  gesture.point = !specialLock && !bothOpenGeom && !twoHandGrabGeom && hs.some(h => h.point);
+
+  // 主导手：优先真实右手，其次正在指向或捏合的
+  let pointerIdx = currentRealSides.indexOf("Right");
+  if (pointerIdx < 0) pointerIdx = hs.findIndex(h => h.point);
   if (pointerIdx < 0) pointerIdx = hs.findIndex(h => h.pinch);
   if (pointerIdx < 0) pointerIdx = 0;
   leadHandIdx = pointerIdx;
   const pointer = hs[pointerIdx] || hs[0];
   const pincer = hs.find(h => h.pinch) || pointer;
-
-  // —— 手掌顺/逆时针旋转 → 角速度 ——
-  const pa = pointer.palmAngle;
-  let spinActive = false;
-  if (lastPalmAngle !== null && tNow - lastPalmAngleTime < 100) {
-    let d = pa - lastPalmAngle;
-    if (d > Math.PI) d -= Math.PI * 2;
-    if (d < -Math.PI) d += Math.PI * 2;
-    if (Math.abs(d) > 0.014) {
-      const dtSec = Math.max((tNow - lastPalmAngleTime) / 1000, 0.016);
-      const SPIN_GAIN = 1.7;
-      let rawSpin = clamp((d / dtSec) * SPIN_GAIN, -3.2, 3.2);
-      if (Math.abs(rawSpin) < 0.28) rawSpin = 0;
-      smoothSpin += (-rawSpin - smoothSpin) * 0.5;
-      spinActive = Math.abs(rawSpin) > 0;
-    } else {
-      smoothSpin *= 0.82;
-    }
-  }
-  const indexLeading = gesture.point || gesture.pinch || twoHandSpecial;
-  if (indexLeading) { smoothSpin = 0; spinActive = false; }
-  if (!spinActive) smoothSpin *= 0.94;
-  lastPalmAngle = pa;
-  lastPalmAngleTime = tNow;
-  gesture.spin = smoothSpin;
-  gesture.spinActive = Math.abs(smoothSpin) > 0.1 && !indexLeading;
-  if (!gesture.spinActive) gesture.spin = 0;
 
   // 镜像到用户看到的画面
   const mx = (p) => 1 - p.x;
@@ -722,39 +1312,49 @@ function updateGesture(results) {
   gesture.palmX = mx(pointer.palm);
   gesture.palmY = pointer.palm.y;
 
-  // 双手：手掌间距 → 整体缩放；单手：张合度 → 轻微缩放（均平滑）
+  if (twoHandGrabGeom) {
+    gesture.twoHandGrabX = (mx(hs[0].palm) + mx(hs[1].palm)) * 0.5;
+    gesture.twoHandGrabY = (hs[0].palm.y + hs[1].palm.y) * 0.5;
+  }
+
+  // 双手：手掌间距 → 整体缩放；单手：张合度 → 轻微缩放（高响应平滑）
   let rawScale;
   if (hs.length >= 2) {
     const span = dist2(hs[0].palm, hs[1].palm);
-    rawScale = lerp(0.72, 1.62, smoothstep(0.12, 0.68, span));
+    rawScale = lerp(0.76, 1.56, smoothstep(0.14, 0.68, span));
   } else {
-    rawScale = 0.82 + 0.36 * gesture.openness;
+    rawScale = 0.85 + 0.32 * gesture.openness;
   }
-  smoothScale += (rawScale - smoothScale) * 0.18;
+  smoothScale += (rawScale - smoothScale) * 0.36;
   gesture.scale = smoothScale;
 
   // 保留数据结构但不向树上方绘制任何拖尾
   gesture.palmPath.length = 0;
   gesture.pathActive = false;
 
-  // 模式优先级：双手合十 > 双手张开 > 指向(仅画布书写) > 捏合 > 旋转 > 握拳/张开
+  // 专属画布双手分工更新：
+  // - 真实右手：拇指+食指捏合（👌）落墨写字，松开平滑移动光标，握紧拳休息隐藏
+  // - 真实左手：左右滑切颜色，上滑切笔触大小，下滑快速撤销；左手反剪刀手返回圣诞树
+  // - 双手食指交叉（✕）：撤销上一笔（含 160ms 防遮挡掉帧宽容），期间屏蔽左右手画笔与切色防误触
+  const canvasBlocked = prayerGeom || peaceGeom || crossUndoGeom;
+  const canvasRightIdx = updateCanvasRightHand(list, hs, currentRealSides, canvasBlocked, tNow);
+  const canvasLeftIdx = updateCanvasLeftHandSwipe(list, hs, currentRealSides, canvasBlocked, tNow);
+
+  // 模式优先级：竖大拇指许愿 > 反剪刀手 > 双手持续抓取 > 双手张开 > 握拳/张开
   gesture.mode = prayerGeom ? "prayer"
+    : peaceGeom ? "peace"
+    : twoHandGrabGeom ? "two-hand-grab"
     : bothOpenGeom ? "both-open"
-    : gesture.point ? "point"
-    : gesture.pinch ? "pinch"
-    : gesture.spinActive ? "spin"
-    : gesture.openness < 0.32 ? "fist"
+    : gesture.openness < 0.34 ? "fist"
     : "open";
 
   if (debugOn) {
-    const fmt = (h, i) => `手${i} 指[${h.exts.map(e => e.toFixed(2)).join(" ")}] ` +
-      `弯${h.indexBend.toFixed(0)}° 伸距${(h.indexReach || 0).toFixed(2)} ` +
-      `圈${h.pinchRatio.toFixed(2)} ` +
-      `${h.point ? "●指" : "○"}${h.pinch ? "捏" : ""} 张${h.openness.toFixed(2)}`;
+    const fmt = (h, i) => `手${i}(${currentRealSides[i] === "Right" ? "真右" : "真左"}) 指[${h.exts.map(e => e.toFixed(2)).join(" ")}] ` +
+      `👍${h.thumbsUp ? "✓" : "✗"} ✌${h.peace ? "✓" : "✗"} 抓${h.grab ? "✓" : "✗"} 张${h.openness.toFixed(2)}`;
     const lines = hs.map(fmt);
     const span9 = list.length === 2 ? dist2(list[0][9], list[1][9]).toFixed(2) : "-";
-    lines.push(`→ 场景 ${gesture.sceneMode}  模式 ${gesture.mode}  祈愿 ${gesture.wishPhase}`);
-    lines.push(`双手张开:${bothOpenGeom ? "✓" : "✗"}(距${span9})  双手合十:${prayerGeom ? "✓" : "✗"}`);
+    lines.push(`→ 场景 ${gesture.sceneMode}  模式 ${gesture.mode}  祈愿 ${gesture.wishPhase}  交叉撤销 ${crossUndoGeom ? "✓" : "✗"}`);
+    lines.push(`画布右手:${gesture.canvasRightPresent ? gesture.canvasRightMode : "none"}(idx=${canvasRightIdx})  左手:${gesture.canvasLeftPresent ? (gesture.canvasLeftSwipeDir || "ready") : "none"}(idx=${canvasLeftIdx})  双距${span9}`);
     renderDebug(lines.join("\n"));
   }
 
@@ -767,11 +1367,28 @@ function updateGesture(results) {
 function drawOverlay(landmarksList) {
   const w = els.overlay.width, h = els.overlay.height;
   overlayCtx.clearRect(0, 0, w, h);
-  const accent = gesture.pinch ? "#ffe6a8" : gesture.point ? "#bfe9d3" : "#f0d9a6";
+  const inCanvas = gesture.sceneMode === "canvas";
+  const defaultAccent = gesture.twoHandGrab
+    ? "#ffe6a8"
+    : gesture.peaceActive
+      ? "#9de6ff"
+      : gesture.bothOpen
+        ? "#bfe9d3"
+        : "#f0d9a6";
 
   landmarksList.forEach((lm, hi) => {
-    overlayCtx.strokeStyle = accent;
-    overlayCtx.globalAlpha = 0.85;
+    const isRealRight = currentRealSides[hi] === "Right";
+    const isLeftInCanvas = inCanvas && !isRealRight;
+    const leftSwiped = isLeftInCanvas && (now() - gesture.canvasLeftSwipeAt < 420);
+    const strokeCol = isLeftInCanvas
+      ? (leftSwiped ? "#88e2ff" : "rgba(155, 224, 255, 0.72)")
+      : (inCanvas ? (gesture.canvasRightMode === "draw" ? "#ffe39c" : "#f7d996") : defaultAccent);
+    const jointCol = isLeftInCanvas
+      ? (leftSwiped ? "rgba(180, 240, 255, 0.98)" : "rgba(175, 228, 255, 0.78)")
+      : (inCanvas ? "rgba(255, 236, 186, 0.96)" : "rgba(255,232,184,0.9)");
+
+    overlayCtx.strokeStyle = strokeCol;
+    overlayCtx.globalAlpha = isLeftInCanvas ? (leftSwiped ? 0.96 : 0.78) : 0.9;
     overlayCtx.lineWidth = Math.max(2, w / 420);
     overlayCtx.lineCap = "round";
     for (const [a, b] of CONNECTIONS) {
@@ -783,17 +1400,21 @@ function drawOverlay(landmarksList) {
     for (const p of lm) {
       overlayCtx.beginPath();
       overlayCtx.arc(p.x * w, p.y * h, Math.max(2.4, w / 340), 0, Math.PI * 2);
-      overlayCtx.fillStyle = "rgba(255,232,184,0.9)";
+      overlayCtx.fillStyle = jointCol;
       overlayCtx.fill();
     }
-    // 捏合高亮圈
-    if (pinchStates[hi]) {
-      const x = (lm[4].x + lm[8].x) / 2 * w;
-      const y = (lm[4].y + lm[8].y) / 2 * h;
+    // 落墨/撤销/抓图高亮圈（画布模式对右手捏合落墨或双手食指交叉画金/粉光环，树态对双手持续抓取画金环）
+    const showDrawRing = inCanvas
+      ? (gesture.canvasUndoActive || (isRealRight && gesture.canvasRightMode === "draw"))
+      : gesture.twoHandGrab;
+    if (showDrawRing) {
+      const usePinchCenter = !gesture.canvasUndoActive;
+      const x = (usePinchCenter ? (lm[4].x + lm[8].x) / 2 : lm[8].x) * w;
+      const y = (usePinchCenter ? (lm[4].y + lm[8].y) / 2 : lm[8].y) * h;
       overlayCtx.beginPath();
       overlayCtx.arc(x, y, 18, 0, Math.PI * 2);
-      overlayCtx.strokeStyle = "rgba(255,226,160,0.9)";
-      overlayCtx.lineWidth = 2;
+      overlayCtx.strokeStyle = gesture.canvasUndoActive ? "rgba(255,156,196,0.95)" : "rgba(255,226,160,0.95)";
+      overlayCtx.lineWidth = 2.2;
       overlayCtx.stroke();
     }
     overlayCtx.globalAlpha = 1;
@@ -829,29 +1450,42 @@ function updateHUD() {
   } else if (gesture.sceneMode === "transition-to-tree") {
     label = ["回旋 · 返回中", "画作已保留，圣诞树正凝聚归来…", clamp(1 - gesture.transitionEnergy, 0.25, 1)];
   } else if (gesture.sceneMode === "canvas") {
-    if (gesture.bothOpen) {
-      label = ["双手张开 · 返回", "保持片刻，平滑回到圣诞树", clamp(0.2 + gesture.bothOpenProgress * 0.8, 0.2, 1)];
-    } else if (gesture.point) {
-      label = ["画布 · 荧光落笔", "食指隔空挥毫，星尘随笔尖绽放", 1];
+    if (gesture.peaceActive) {
+      label = ["左手反剪刀手 · 返回圣诞树", "保持片刻，平滑回到圣诞树", clamp(0.2 + gesture.peaceProgress * 0.8, 0.2, 1)];
+    } else if (gesture.canvasUndoActive) {
+      label = ["双手食指交叉 ✕ · 撤销", "保持片刻即可撤销上一笔", clamp(0.25 + gesture.canvasUndoProgress * 0.75, 0.25, 1)];
+    } else if (gesture.canvasLeftSwipeDir) {
+      const dirText =
+        gesture.canvasLeftSwipeDir === "up"
+          ? "上滑切笔触大小"
+          : gesture.canvasLeftSwipeDir === "down"
+            ? "下滑已撤销上一笔"
+            : gesture.canvasLeftSwipeDir === "right"
+              ? "右滑切下一色"
+              : "左滑切上一色";
+      label = [`左手 · ${dirText}`, "一划即响应 · 右手随时捏合继续书写", 0.92];
+    } else if (gesture.canvasRightPresent && gesture.canvasRightMode === "draw") {
+      label = ["右手捏合 · 落墨中", "松开即抬笔 · 双指交叉或左手下滑撤销", 1];
+    } else if (gesture.canvasRightPresent && gesture.canvasRightMode === "move") {
+      label = ["右手松开 · 移动光标", "拇指+食指捏合落墨 · 双指交叉/左手下滑撤销 · 左手反剪刀返回", 0.58];
     } else {
-      label = ["星光写字画布", "单指隔空写字 · 鼠标直写 · 双手张开返回树", 0.35];
+      label = ["星光写字画布", "右手捏合写字 / 松开移位 · 双指交叉或左手下滑撤销 · 左手反剪刀返回", 0.3];
     }
   } else if (gesture.wishPhase === "charging") {
-    label = ["双手合十 · 祈愿", "心愿凝聚中，2 秒后绽放祝福语…", clamp(gesture.prayerProgress, 0.1, 1)];
+    label = ["竖大拇指 · 祈愿", "心愿凝聚中，2 秒后绽放祝福语…", clamp(gesture.prayerProgress, 0.1, 1)];
   } else if (gesture.wishPhase === "showing") {
     label = ["星光祝福", "愿这一句温柔，落在你的冬夜里", 1];
   } else {
     label = {
-      idle: ["等待手势", "握拳聚树 · 双手张开进画布 · 双手合十祈愿", 0.15],
-      fist: ["握拳 · 聚合", "星光收拢，化作一棵圣诞树", 1 - gesture.openness],
-      open: ["张开 · 绽放", "单手张合扩散 · 双手张开飞旋进画布", gesture.openness],
-      pinch: grabbedRec
-        ? ["捏合 · 赏图", `已抓取「${grabbedRec.caption || "圣诞回忆"}」· 松手放回`, 1]
-        : ["捏合 · 抓图", "对准树上照片捏合，即可拉近放大", 0.9],
-      spin: ["旋掌 · 转动", "顺 / 逆时针转动手掌，让树旋转", 0.7],
-      point: ["单指姿态", "双手张开进入专属写字画布后即可隔空写字", 0.45],
-      "both-open": ["双手张开 · 切画布", "保持 0.4 秒，圣诞树飞速旋转进入写字画布", clamp(0.2 + gesture.bothOpenProgress * 0.8, 0.2, 1)],
-      prayer: ["双手合十 · 祈愿", "保持合十，2 秒光环汇聚后绽放祝福", 0.9],
+      idle: ["等待手势", "双手张开旋转划过照片 · 双手抓取放大 · 反剪刀手进画布 · 竖大拇指祈愿", 0.15],
+      fist: ["等待手势", "双手张开旋转划过照片 · 双手抓取放大 · 反剪刀手进画布 · 竖大拇指祈愿", 0.18],
+      open: ["单手张开 · 绽放", "双手同时张开，圣诞树将旋转并让照片依次划过眼前", gesture.openness],
+      "both-open": ["双手张开 · 照片巡游", "圣诞树已打开旋转，照片依次划过 · 双手持续抓取即可放大眼前照片", 0.92],
+      "two-hand-grab": grabbedRec
+        ? ["双手抓取 · 赏图", `正放大「${grabbedRec.caption || "圣诞回忆"}」· 持续握持欣赏，松开回树`, 1]
+        : ["双手抓取 · 放大照片", "保持双手抓取，立刻拉近放大眼前划过的照片", 0.95],
+      peace: ["反剪刀手 · 进入画布", "保持片刻，圣诞树飞旋进入专属写字画布", clamp(0.2 + gesture.peaceProgress * 0.8, 0.2, 1)],
+      prayer: ["竖大拇指 · 祈愿", "保持竖大拇指，2 秒光环汇聚后绽放祝福", 0.9],
     }[gesture.mode] || ["等待手势", "", 0.2];
   }
 
@@ -864,11 +1498,15 @@ function updateHUD() {
     item.classList.toggle("is-active", item.dataset.gesture === dockMode);
   });
 
-    // 摄像头预览小窗在已开启摄像头时可供随时切换，但绝不遮挡圣诞树主体
-    const handCountText = gesture.handCount + " / 2";
-    if (els.handCount.textContent !== handCountText) els.handCount.textContent = handCountText;
-    els.cameraPanel.classList.toggle("is-tracking", gesture.handPresent);
-    els.videoPlaceholder.style.opacity = gesture.handPresent ? "0" : "1";
+  // 右下角镜头捕捉小窗实时状态：视频流开启后隐藏等待占位，追踪状态随检测联动
+  const handCountText = gesture.handCount + " / 2";
+  if (els.handCount.textContent !== handCountText) els.handCount.textContent = handCountText;
+  const trackingActive = gesture.sceneMode === "canvas"
+    ? (gesture.canvasRightPresent || gesture.canvasLeftPresent)
+    : gesture.handPresent;
+  els.cameraPanel.classList.toggle("is-tracking", trackingActive);
+  els.cameraPanel.classList.toggle("is-live", !!stream);
+  els.videoPlaceholder.style.opacity = stream ? "0" : "1";
 }
 
 /* ============================================================
@@ -887,6 +1525,15 @@ function syncSceneClasses() {
   root.classList.toggle("is-transitioning", inTrans);
   if (els.writeStage) {
     els.writeStage.setAttribute("aria-hidden", String(!inCanvas));
+  }
+  if (!inCanvas) {
+    crossUndoHoldStart = 0;
+    crossUndoLastSeenAt = 0;
+    crossUndoWaitRelease = false;
+    gesture.canvasUndoActive = false;
+    gesture.canvasUndoProgress = 0;
+    resetCanvasRightState();
+    resetCanvasLeftState();
   }
 }
 bus.on("scene:mode-change", syncSceneClasses);
@@ -940,7 +1587,7 @@ function startTransitionToCanvas() {
       gesture.transitionFade = 0;
       setSceneMode("canvas");
       updateHUD();
-      showToast("已进入星光写字画布 · 单指隔空或鼠标挥毫 ✦", 2400);
+      showToast("已进入星光写字画布 · 右手捏合写字/松开移位，双指交叉或左手下滑撤销，左手反剪刀返回 ✦", 3400);
     }
   }
   sceneTransRaf = requestAnimationFrame(step);
@@ -983,7 +1630,7 @@ function startTransitionToTree() {
 }
 
 /* ============================================================
-   六·五、双手合十祈愿 —— 精准 2.0 秒光环凝聚过渡 → 绽放祝福语
+   六·五、单手竖大拇指 👍 祈愿 —— 精准 2.0 秒光环凝聚过渡 → 绽放祝福语
    ============================================================ */
 // 小众、简洁、克制的高级短句（中文 + 一句英文落款）
 const WISHES = [
@@ -1039,7 +1686,7 @@ function cancelPrayerFlow() {
   gesture.prayerProgress = 0;
 }
 
-/** 触发「双手合十」祈愿：0~2000ms 金色星芒汇聚 → 满 2000ms 绽放祝福语 */
+/** 触发「竖大拇指 👍」祈愿：0~2000ms 金色星芒汇聚 → 满 2000ms 绽放祝福语 */
 function startPrayerWishFlow() {
   if (gesture.sceneMode !== "tree" || gesture.wishPhase !== "idle" || wishAnimating) return;
   if (gesture.grabbedPhotoId !== null) clearGrabbedPhoto();
@@ -1428,9 +2075,16 @@ function enterExperience(withCamera) {
   bootScene();
   loadLocalPhotos();          // 根目录图片自动上树（无需手动删默认图/上传）
   root.classList.toggle("is-live", withCamera);
-  // 摄像头预览小窗默认安静收起在右下角，用户想看时点顶栏摄像头按钮展开，不遮挡圣诞树
-  els.cameraPanel.classList.remove("is-visible");
-  els.cameraPanel.classList.add("is-collapsed");
+  // 通过摄像头进入体验时，默认自动展开右下角镜头捕捉小窗（清晰展示镜像画面 + 21 点骨架），不遮挡中央圣诞树
+  if (withCamera && stream) {
+    els.cameraPanel.classList.add("is-live", "is-visible");
+    els.cameraPanel.classList.remove("is-collapsed");
+    els.cameraToggle?.classList.add("is-active");
+  } else {
+    els.cameraPanel.classList.remove("is-live", "is-visible");
+    els.cameraPanel.classList.add("is-collapsed");
+    els.cameraToggle?.classList.remove("is-active");
+  }
   setTimeout(() => { els.intro.style.display = "none"; }, 1000);
   showWelcomeOnce();
 }
@@ -1466,18 +2120,23 @@ async function startCamera() {
   els.startLabel.textContent = "正在开启…";
   try {
     stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+      video: {
+        facingMode: "user",
+        width: { ideal: 480 },
+        height: { ideal: 360 },
+        frameRate: { ideal: 30, min: 20 },
+      },
       audio: false,
     });
     els.webcam.srcObject = stream;
     await els.webcam.play();
-    els.overlay.width = els.webcam.videoWidth || 1280;
-    els.overlay.height = els.webcam.videoHeight || 720;
+    els.overlay.width = els.webcam.videoWidth || 480;
+    els.overlay.height = els.webcam.videoHeight || 360;
     els.webcam.classList.add("is-playing");
     lastVideoTime = -1;
     enterExperience(true);
     startLoop();
-    showToast("摄像头已开启 · 试试握拳与张开 ✦", 3600);
+    showToast("摄像头已开启 · 双手张开旋转划过照片，反剪刀手进画布 ✦", 3600);
   } catch (e) {
     console.error(e);
     const isSecurityErr = e && (e.name === "NotAllowedError" || e.name === "SecurityError");
@@ -1512,6 +2171,7 @@ els.cameraToggle.addEventListener("click", () => {
     const nextOpen = !els.cameraPanel.classList.contains("is-visible");
     els.cameraPanel.classList.toggle("is-visible", nextOpen);
     els.cameraPanel.classList.toggle("is-collapsed", !nextOpen);
+    els.cameraToggle?.classList.toggle("is-active", nextOpen);
   } else {
     setStatus(handLandmarker ? "点击开启摄像头" : "手势模型加载中…", handLandmarker ? "ready" : "");
     startCamera();
@@ -1520,11 +2180,8 @@ els.cameraToggle.addEventListener("click", () => {
 els.cameraClose.addEventListener("click", () => {
   els.cameraPanel.classList.remove("is-visible");
   els.cameraPanel.classList.add("is-collapsed");
+  els.cameraToggle?.classList.remove("is-active");
 });
-
-// 手势训练师：初始化面板 + 顶栏入口
-initTrainer();
-$("trainer-btn").addEventListener("click", showTrainer);
 
 // 净屏观赏：顶栏按钮 + 右上角退出按钮（看得见的入口，不必记快捷键）
 function enterCinema() {
@@ -1537,7 +2194,7 @@ function exitCinema() {
   showToast("已退出净屏观赏", 1400);
 }
 els.cinemaBtn.addEventListener("click", () => {
-  if (learnConfig.previewMode) exitCinema(); else enterCinema();
+  if (previewMode) exitCinema(); else enterCinema();
 });
 els.cinemaExit.addEventListener("click", exitCinema);
 
@@ -1561,7 +2218,7 @@ function startLoop() {
   function frame(t) {
     requestAnimationFrame(frame);
     if (!stream || !handLandmarker || els.webcam.readyState < 2) return;
-    // 即使视频帧短暂卡顿，也持续驱动手势抓取的 320ms 滞回释放判断
+    // 即使视频帧短暂卡顿，也持续驱动双手抓取的滞回释放判断
     if (els.webcam.currentTime === lastVideoTime) {
       if (gesture.grabMode === "gesture") updateGesturePhotoGrab(t);
       return;
@@ -1577,27 +2234,17 @@ function startLoop() {
     }
 
     const landmarks = updateGesture(results);
-
-    // —— 机器学习识别：对主导手提取特征 → 预测 → 可选接管 ——
-    const learnLm = currentLandmarks[leadHandIdx] || currentLandmarks[0];
-    recognize(learnLm || null);
-    applyTakeover();
-
     drawOverlay(landmarks);
     drawTrail();
     updateGesturePhotoGrab(t);
     updateHUD();
-    updateTrainer(t);
   }
   requestAnimationFrame(frame);
 }
 
 /* ============================================================
-   十·五、照片 3D 抓取放大（手势 pinch 滞回防抖 + 鼠标点击锁定）
+   十·五、照片 3D 抓取放大（双手持续抓取放大当前划过照片 + 鼠标点击锁定）
    ============================================================ */
-const PINCH_RELEASE_DEBOUNCE_MS = 320;
-let lastPinchActiveAt = 0;
-
 function findNearestScreenPhoto(nx, ny, radiusPx) {
   const list = getScreenPhotos();
   if (!list.length) return null;
@@ -1614,7 +2261,6 @@ function findNearestScreenPhoto(nx, ny, radiusPx) {
     }
   }
   if (!best) return null;
-  // 命中半径内优先抓最近的照片；若用户直接对着树捏合且距离在宽容范围内也友好捕获
   if (bestDist <= radiusPx) return best;
   return null;
 }
@@ -1625,23 +2271,40 @@ function updateGesturePhotoGrab(nowMs) {
   // 鼠标锁定态不被手势自动覆盖（除非用户手动放回）
   if (gesture.grabMode === "locked") return;
 
-  const isPinching = gesture.handPresent && gesture.pinch && !gesture.bothOpen && !gesture.prayerActive;
-  if (isPinching) {
-    lastPinchActiveAt = nowMs;
-    // 已经抓中某张照片：锁定该照片，避免轻微抖动在两张之间反复跳切
+  const isGrabbing =
+    gesture.handPresent &&
+    gesture.twoHandGrab &&
+    !gesture.prayerActive &&
+    !gesture.peaceActive;
+
+  if (isGrabbing) {
+    lastTwoHandGrabAt = nowMs;
+    // 已经抓中某张照片：持续握持期间稳定锁定该照片，松开双手才会放回树上
     if (gesture.grabMode === "gesture" && gesture.grabbedPhotoId !== null) {
       return;
     }
-    const radius = Math.max(135, Math.min(window.innerWidth, window.innerHeight) * 0.24);
-    let hit = findNearestScreenPhoto(gesture.pinchX, gesture.pinchY, radius);
-    // 兜底：若捏合点附近没直接扫到，但屏幕中心附近有照片，则兜底抓取离屏幕中心最近的
-    if (!hit) hit = findNearestScreenPhoto(0.5, 0.5, radius * 1.15);
-    if (hit) {
-      setGrabbedPhoto(hit.id, "gesture");
+    // 1) 优先抓取「双手张开旋转巡游」时最靠近镜头正前方划过的照片（frontPhotoId）
+    let targetId = null;
+    if (gesture.frontPhotoId !== null && photos.some(p => p.id === gesture.frontPhotoId)) {
+      targetId = gesture.frontPhotoId;
+    }
+    // 2) 其次抓取离双手中心或屏幕正中最近的照片
+    if (targetId === null) {
+      const radius = Math.max(180, Math.min(window.innerWidth, window.innerHeight) * 0.34);
+      let hit = findNearestScreenPhoto(gesture.twoHandGrabX, gesture.twoHandGrabY, radius);
+      if (!hit) hit = findNearestScreenPhoto(0.5, 0.5, radius * 1.4);
+      if (hit) targetId = hit.id;
+    }
+    // 3) 最终兜底：若树上有照片但暂时在背面，抓第一张
+    if (targetId === null && photos.length > 0) {
+      targetId = photos[0].id;
+    }
+    if (targetId !== null) {
+      setGrabbedPhoto(targetId, "gesture");
     }
   } else if (gesture.grabMode === "gesture" && gesture.grabbedPhotoId !== null) {
-    // 滞回防抖：等待 ~320ms 再释放飞回树上，防止 MediaPipe 掉帧闪烁
-    if (nowMs - lastPinchActiveAt >= PINCH_RELEASE_DEBOUNCE_MS) {
+    // 轻度滞回防抖（240ms），防止 MediaPipe 掉帧导致放大照片闪烁回弹
+    if (nowMs - lastTwoHandGrabAt >= TWO_HAND_GRAB_RELEASE_MS) {
       clearGrabbedPhoto();
     }
   }
@@ -1802,13 +2465,14 @@ function initMagicWorkshop() {
 
     if (els.musicStatusHint) {
       if (st.playing) {
+        const bpmTag = gesture.beatBpm > 0 ? ` · ${gesture.beatBpm} BPM 节拍律动` : " · 树随节拍律动旋转";
         els.musicStatusHint.textContent = st.source === "local"
-          ? "正在播放本地音频 · 星光随旋律律动"
-          : "正在演奏圣诞八音盒 · 星光随旋律律动";
+          ? `正在播放个人音频${bpmTag}`
+          : `正在演奏圣诞八音盒${bpmTag}`;
       } else if (!st.unlocked) {
-        els.musicStatusHint.textContent = "等待交互解锁音频 · 点击播放开启圣诞旋律";
+        els.musicStatusHint.textContent = "等待交互解锁音频 · 点击播放或导入个人音乐";
       } else {
-        els.musicStatusHint.textContent = "已暂停 · 点击播放或切换圣诞曲目";
+        els.musicStatusHint.textContent = "已暂停 · 可播放内置旋律或导入本地音频随节奏转树";
       }
     }
 
@@ -1873,8 +2537,8 @@ function initMagicWorkshop() {
 
     if (els.writeHint) {
       els.writeHint.textContent = st.strokeCount > 0
-        ? `画布已保留 ${st.strokeCount} 笔作品 · 双手张开或点击上方按钮飞旋进入`
-        : "圣诞树界面禁止误画；双手张开保持 0.4s 或点上方按钮飞旋进入画布";
+        ? `画布已保留 ${st.strokeCount} 笔作品 · 反剪刀手或点击上方按钮飞旋进入`
+        : "圣诞树界面禁止误画；反剪刀手保持片刻或点上方按钮飞旋进入画布";
     }
   }
   bus.on("write:state", syncWriteUI);
@@ -1893,7 +2557,7 @@ function initMagicWorkshop() {
 
   const onGestureToggle = (e) => {
     setGestureWriteEnabled(e.target.checked);
-    showToast(e.target.checked ? "画布单指隔空写字已开启 ✦" : "画布单指隔空写字已暂停", 1600);
+    showToast(e.target.checked ? "画布右手隔空写字已开启 ✦" : "画布右手隔空写字已暂停", 1600);
   };
   const onMouseToggle = (e) => {
     setMouseWriteEnabled(e.target.checked);
@@ -1935,7 +2599,7 @@ function initMagicWorkshop() {
     }
   });
 
-  // 双手合十祈愿 2 秒过渡预览按钮（无摄像头也能完整预览）
+  // 竖大拇指祈愿 2 秒过渡预览按钮（无摄像头也能完整预览）
   els.prayerPreviewBtn?.addEventListener("click", () => {
     unlockAudio();
     if (gesture.sceneMode !== "tree") {
@@ -2002,19 +2666,32 @@ function initMagicWorkshop() {
     showToast("空中 3D 祝福语已散去", 1400);
   });
 
-  // 微弱音频能量可视化（驱动 EQ 条高度）
+  // 实时音频节拍可视化（驱动 EQ 条高度与 BPM 状态更新）
   const eqBars = els.musicEq ? [...els.musicEq.querySelectorAll("i")] : [];
+  let lastBpmText = "";
   requestAnimationFrame(function animateEq(nowT) {
     requestAnimationFrame(animateEq);
     if (!eqBars.length) return;
-    const e = getAudioEnergy();
-    if (e > 0.004) {
+    const beat = getAudioBeatInfo();
+    const e = beat.energy;
+    const bands = [beat.bass, beat.mid, beat.high, Math.max(beat.pulse, e)];
+    if (beat.playing && (e > 0.004 || beat.pulse > 0.01)) {
       eqBars.forEach((bar, i) => {
-        const wave = 0.55 + 0.45 * Math.sin(nowT * 0.012 + i * 1.45);
-        const scaleY = clamp(0.18 + e * 0.95 * wave, 0.16, 1);
+        const b = bands[i % bands.length] || e;
+        const scaleY = clamp(0.18 + b * 0.92 + beat.pulse * 0.22, 0.16, 1);
         bar.style.transform = `scaleY(${scaleY.toFixed(2)})`;
       });
+      if (els.musicStatusHint && beat.bpm > 0) {
+        const nextText = beat.source === "local"
+          ? `正在播放个人音频 · ${beat.bpm} BPM 树随节拍律动`
+          : `正在演奏圣诞八音盒 · ${beat.bpm} BPM 树随节拍律动`;
+        if (nextText !== lastBpmText) {
+          lastBpmText = nextText;
+          els.musicStatusHint.textContent = nextText;
+        }
+      }
     } else {
+      lastBpmText = "";
       eqBars.forEach((bar) => { bar.style.transform = "scaleY(0.18)"; });
     }
   });
@@ -2027,16 +2704,15 @@ requestAnimationFrame(function idleDraw() {
   requestAnimationFrame(idleDraw);
 });
 
-// 键盘快捷：Esc 关闭放大照片 / 大图 / 手势训练师 / 面板 / 返回圣诞树 / 净屏观赏
+// 键盘快捷：Esc 关闭放大照片 / 大图 / 面板 / 返回圣诞树 / 净屏观赏
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (els.dedicationEditor.classList.contains("is-open")) closeDedicationEditor();
   else if (gesture.sceneMode === "canvas") startTransitionToTree();
   else if (gesture.grabbedPhotoId !== null) clearGrabbedPhoto();
   else if (viewerState.open) closeViewer();
-  else if (isTrainerOpen()) hideTrainer();
   else if (els.memoryPanel.classList.contains("is-open")) closeMemory();
-  else if (learnConfig.previewMode) exitCinema();
+  else if (previewMode) exitCinema();
 });
 
 console.log("✅ 全部交互已绑定");
